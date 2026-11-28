@@ -40,6 +40,7 @@ import shutil
 from pathlib import Path
 from typing import Literal
 
+import cv2
 import numpy as np
 from astropy.io import fits
 from pydantic import BaseModel, Field
@@ -143,12 +144,16 @@ def _smooth(s: np.ndarray, r: int = 2) -> np.ndarray:
 
 
 def _grow(m: np.ndarray, r: int) -> np.ndarray:
-    """Max filter (square, radius r): widen the star mask over the halos."""
-    out = m.copy()
-    for dy in range(-r, r + 1):
-        for dx in range(-r, r + 1):
-            out = np.maximum(out, np.roll(np.roll(m, dy, 0), dx, 1))
-    return out
+    """Widen the star mask over the halos: a round max filter, then softened.
+
+    The mask switches color off around a star. A square, hard-edged one left
+    a flat gray box around every star on a colored sky (worst on the faint
+    ones); a disk with a soft edge reads as the star's own halo.
+    """
+    disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+    out = cv2.dilate(np.ascontiguousarray(m, dtype=np.float32), disk)
+    out = cv2.GaussianBlur(out, (0, 0), max(r / 2.0, 0.5))
+    return np.clip(out * 1.3, 0.0, 1.0)
 
 
 def _spread(c: np.ndarray, k: int = BLOCK) -> tuple[float, float]:
@@ -222,12 +227,17 @@ def hoo(
     # Stars stay white: color fades out where a pixel is far above its block.
     local = _upsample(_blocks(lum, k), shape, k)
     star = _grow(np.clip((lum / np.maximum(local, 1e-9) - 1.3) / 0.7, 0, 1), halo)
-    amount = wf * (1 - star)
+    # Split each pixel's light into the sky under it and the star on top. The
+    # sky is colored all the way through, so there is no hole in the color
+    # where a star sits (a mask that switched color off left a pale patch
+    # around every star); the star's excess light is added as plain white.
+    sky_lum = lum * (1 - star) + np.minimum(lum, local) * star
+    star_lum = np.clip(lum - sky_lum, 0.0, None)
     ha_rgb, oiii_rgb = hue_rgb(ha_hue), hue_rgb(oiii_hue)
     col = (1 - tf)[None] * ha_rgb[:, None, None] + tf[None] * oiii_rgb[:, None, None]
     col = col / col.mean(axis=0, keepdims=True)
-    col = 1 + amount[None] * (col - 1)
-    out = lum[None] * col + max(hsky, 0.0)
+    col = 1 + wf[None] * (col - 1)
+    out = sky_lum[None] * col + star_lum[None] + max(hsky, 0.0)
     # Zero stays zero so the registration border is still nodata downstream.
     return np.where(lit[None], np.clip(out, 0.0, 1.0), 0.0).astype(np.float32)
 
@@ -235,7 +245,7 @@ def hoo(
 @register("channel_map")
 class ChannelMapNode(Node[ChannelMapParams]):
     id = "channel_map"
-    version = 7
+    version = 8
     tier = "keep"
 
     inputs = {"image": PortType.IMAGE_FITS}
