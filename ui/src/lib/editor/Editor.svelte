@@ -22,6 +22,9 @@
     type ControlDef, type Ctx, type Draft, type Tab,
   } from './controls';
   import { PALETTES, STYLES, type Look } from './looks';
+  import {
+    FIT, MAX_ZOOM, actualSize, clampView, viewStyle, zoomAt, type Size, type ZoomView,
+  } from './zoom';
 
   type View = 'edit' | 'pipeline' | 'details';
   type Props = {
@@ -44,7 +47,8 @@
     onReprocess?: () => void;
     upgradeLabel?: string | null;
     onUpgrade?: () => void;
-    versions: Snippet;
+    /** The Versions tab. Compare puts a version on the picture's Before side. */
+    versions: Snippet<[{ comparing: number | null; onCompare: (seq: number) => void }]>;
   };
   let {
     project, title, subtitle = '', resultSrc, rendering, nodeStatus = {}, jobProgress = 0,
@@ -188,7 +192,13 @@
   let previewOk = $state(true);
   let previewBusy = $state(false);
   let queued = false;
-  let maxEdge = 1280;
+  // Zoom and pan of the picture (see zoom.ts); `art` is the shown picture's own size.
+  let view = $state<ZoomView>({ ...FIT });
+  let art = $state<Size | null>(null);
+  let baseEdge = 1280;
+  // Zoomed in, the preview is rendered as large as the server allows, so
+  // there is detail to look at.
+  const previewEdge = $derived(view.s > 1.3 ? 2048 : baseEdge);
   // The pipeline output the preview starts from changes when a render
   // finishes; refetch then.
   // ---- render progress --------------------------------------------------------
@@ -237,7 +247,7 @@
     previewBusy = true;
     const want = norm(draft);
     try {
-      const blob = await api.quickPreview(project.id, JSON.parse(want), maxEdge);
+      const blob = await api.quickPreview(project.id, JSON.parse(want), previewEdge);
       const url = URL.createObjectURL(blob);
       if (previewUrl) URL.revokeObjectURL(previewUrl);
       previewUrl = url;
@@ -256,7 +266,7 @@
 
   async function fetchBefore() {
     try {
-      const blob = await api.quickPreview(project.id, JSON.parse(norm(startDraft)), maxEdge);
+      const blob = await api.quickPreview(project.id, JSON.parse(norm(startDraft)), previewEdge);
       if (beforeUrl) URL.revokeObjectURL(beforeUrl);
       beforeUrl = URL.createObjectURL(blob);
     } catch {
@@ -269,11 +279,13 @@
   $effect(() => {
     void norm(draft);
     void baseKey;
+    void previewEdge;
     untrack(fetchPreview);
   });
   $effect(() => {
     void norm(startDraft);
     void baseKey;
+    void previewEdge;
     untrack(fetchBefore);
   });
 
@@ -312,42 +324,195 @@
   }
   const lookActive = (l: Look) => (l.active ? l.active(ctx) : false);
 
-  // ---- compare ---------------------------------------------------------------
+  // ---- compare and zoom ------------------------------------------------------
+  // One compare for the whole editor: the picture's Before side is how this
+  // edit started, or any earlier version picked in the Versions tab.
   let compare = $state<'after' | 'split'>('after');
+  let compareSeq = $state<number | null>(null);
   let holding = $state(false);
   let splitPos = $state(50);
-  let holdTimer: ReturnType<typeof setTimeout> | null = null;
   let stage = $state<HTMLDivElement | null>(null);
+  // A version's finished picture, by job: a URL, or null when it is gone from the cache.
+  let versionPics = $state<Record<string, string | null>>({});
 
-  function onStageDown(e: PointerEvent) {
-    if (compare === 'split') {
-      dragSplit(e);
+  async function versionPic(seq: number): Promise<string | null> {
+    const entry = project.history.find((h) => h.seq === seq);
+    if (!entry) return null;
+    if (entry.job_id in versionPics) return versionPics[entry.job_id];
+    let url: string | null = null;
+    try {
+      const job = await api.getJob(entry.job_id);
+      const port = job.outputs && ('image' in job.outputs ? 'image' : Object.keys(job.outputs)[0]);
+      const ref = port && job.outputs ? job.outputs[port] : null;
+      url = ref ? api.previewUrl(ref.node_hash, port as string) : null;
+    } catch {
+      url = null;
+    }
+    versionPics = { ...versionPics, [entry.job_id]: url };
+    return url;
+  }
+
+  /** Compare against a version (or stop, when it is already the one). */
+  async function compareVersion(seq: number) {
+    if (compareSeq === seq) {
+      compareSeq = null;
       return;
     }
-    holdTimer = setTimeout(() => (holding = true), 220);
+    if (!(await versionPic(seq))) {
+      toast.error(`v${seq + 1}'s picture is no longer cached, so it can't be compared.`);
+      return;
+    }
+    compareSeq = seq;
+    compare = 'split';
   }
-  function onStageUp() {
+  const versionUrl = $derived.by(() => {
+    const entry = compareSeq === null ? null : project.history.find((h) => h.seq === compareSeq);
+    return entry ? (versionPics[entry.job_id] ?? null) : null;
+  });
+  const beforeLabel = $derived(
+    versionUrl && compareSeq !== null ? `v${compareSeq + 1}` : 'Before'
+  );
+
+  const stageSize = (): Size => {
+    const r = stage?.getBoundingClientRect();
+    return { w: r?.width ?? 1, h: r?.height ?? 1 };
+  };
+  /** A pointer's position in pixels from the stage's centre. */
+  const fromCentre = (x: number, y: number) => {
+    const r = stage!.getBoundingClientRect();
+    return { x: x - (r.left + r.width / 2), y: y - (r.top + r.height / 2) };
+  };
+  const zoomed = $derived(view.s > 1.001);
+  function zoomBy(factor: number, at?: { x: number; y: number }) {
+    const c = at ?? { x: 0, y: 0 };
+    view = zoomAt(view, view.s * factor, c.x, c.y, stageSize(), art);
+  }
+  const fitView = () => (view = { ...FIT });
+  function toggleZoom(at: { x: number; y: number }) {
+    if (zoomed) fitView();
+    else view = zoomAt(view, actualSize(stageSize(), art, window.devicePixelRatio || 1), at.x, at.y, stageSize(), art);
+  }
+
+  // One pointer on the picture does one thing, chosen when it goes down:
+  // move the split, pan (zoomed in), or hold to peek at Before. Two pointers pinch.
+  type Gesture = 'none' | 'split' | 'pan' | 'peek' | 'pinch';
+  let gesture: Gesture = 'none';
+  const pointers = new Map<number, { x: number; y: number }>();
+  let holdTimer: ReturnType<typeof setTimeout> | null = null;
+  let downAt = { x: 0, y: 0, t: 0 };
+  let lastTap = { x: 0, y: 0, t: 0 };
+  let moved = false;
+
+  const nearDivider = (clientX: number) => {
+    const r = stage!.getBoundingClientRect();
+    return Math.abs(clientX - (r.left + (r.width * splitPos) / 100)) < 28;
+  };
+  function setSplit(clientX: number) {
+    const r = stage!.getBoundingClientRect();
+    splitPos = Math.min(100, Math.max(0, ((clientX - r.left) / r.width) * 100));
+  }
+  function stopHold() {
     if (holdTimer) clearTimeout(holdTimer);
     holdTimer = null;
     holding = false;
   }
-  function dragSplit(e: PointerEvent) {
+
+  function onStageDown(e: PointerEvent) {
     if (!stage) return;
-    const rect = stage.getBoundingClientRect();
-    const move = (ev: PointerEvent) => {
-      splitPos = Math.min(100, Math.max(0, ((ev.clientX - rect.left) / rect.width) * 100));
-    };
-    move(e);
-    const up = () => {
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', up);
-    };
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up);
+    stage.setPointerCapture?.(e.pointerId);
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.size === 2) {
+      stopHold();
+      gesture = 'pinch';
+      return;
+    }
+    moved = false;
+    downAt = { x: e.clientX, y: e.clientY, t: performance.now() };
+    if (compare === 'split' && (!zoomed || nearDivider(e.clientX))) {
+      gesture = 'split';
+      setSplit(e.clientX);
+    } else if (zoomed) {
+      gesture = 'pan';
+    } else {
+      gesture = 'peek';
+    }
+    // Holding still shows Before; moving to pan (zoomed in) cancels it.
+    if (compare !== 'split') holdTimer = setTimeout(() => (holding = true), 220);
   }
 
+  function onStageMove(e: PointerEvent) {
+    const prev = pointers.get(e.pointerId);
+    if (!prev || !stage) return;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (gesture === 'split') {
+      setSplit(e.clientX);
+    } else if (gesture === 'pinch' && pointers.size === 2) {
+      const [a, b] = [...pointers.values()];
+      // The other finger's position is unchanged, so the previous pair is
+      // this pointer's old spot and that one.
+      const other = a === pointers.get(e.pointerId) ? b : a;
+      const d0 = Math.hypot(prev.x - other.x, prev.y - other.y) || 1;
+      const d1 = Math.hypot(e.clientX - other.x, e.clientY - other.y) || 1;
+      const c0 = fromCentre((prev.x + other.x) / 2, (prev.y + other.y) / 2);
+      const c1 = fromCentre((e.clientX + other.x) / 2, (e.clientY + other.y) / 2);
+      const z = zoomAt(view, view.s * (d1 / d0), c0.x, c0.y, stageSize(), art);
+      view = clampView({ ...z, x: z.x + (c1.x - c0.x), y: z.y + (c1.y - c0.y) }, stageSize(), art);
+    } else if (gesture === 'pan' || gesture === 'peek') {
+      if (!moved && Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) > 5) {
+        moved = true;
+        if (zoomed) stopHold();
+      }
+      if (zoomed && moved) {
+        view = clampView({ ...view, x: view.x + (e.clientX - prev.x), y: view.y + (e.clientY - prev.y) }, stageSize(), art);
+      }
+    }
+  }
+
+  function onStageUp(e: PointerEvent) {
+    pointers.delete(e.pointerId);
+    const wasTap = !moved && gesture !== 'pinch' && gesture !== 'split' && performance.now() - downAt.t < 250;
+    stopHold();
+    if (pointers.size === 0) {
+      if (wasTap && stage) {
+        // Two quick taps in one place: fit <-> pixel for pixel.
+        if (performance.now() - lastTap.t < 320 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 30) {
+          toggleZoom(fromCentre(e.clientX, e.clientY));
+          lastTap = { x: 0, y: 0, t: 0 };
+        } else {
+          lastTap = { x: e.clientX, y: e.clientY, t: performance.now() };
+        }
+      }
+      gesture = 'none';
+    } else {
+      gesture = 'none'; // the finger left on the glass does nothing until lifted
+    }
+  }
+
+  function onWheel(e: WheelEvent) {
+    if (tab === 'crop' || !shown) return;
+    e.preventDefault();
+    zoomBy(Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)), fromCentre(e.clientX, e.clientY));
+  }
+  // A wheel listener has to be non-passive to stop the page scrolling.
+  $effect(() => {
+    const el = stage;
+    if (!el) return;
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  });
+
   const shown = $derived(previewOk && previewUrl ? previewUrl : resultSrc);
-  const before = $derived(previewOk && beforeUrl ? beforeUrl : resultSrc);
+  const before = $derived(
+    versionUrl ?? (previewOk && beforeUrl ? beforeUrl : resultSrc)
+  );
+  const picStyle = $derived(viewStyle(view));
+  function onPicLoad(e: Event) {
+    const img = e.currentTarget as HTMLImageElement;
+    if (img.naturalWidth) {
+      art = { w: img.naturalWidth, h: img.naturalHeight };
+      view = clampView(view, stageSize(), art);
+    }
+  }
 
   // ---- crop ------------------------------------------------------------------
   const cropParams = $derived({ ...templateParams(project, cropNode), ...(draft[cropNode] ?? {}) });
@@ -409,6 +574,12 @@
       redo();
     } else if (!meta && e.key === '\\') {
       compare = compare === 'split' ? 'after' : 'split';
+    } else if (!meta && tab !== 'crop' && (e.key === '+' || e.key === '=')) {
+      zoomBy(1.5);
+    } else if (!meta && tab !== 'crop' && (e.key === '-' || e.key === '_')) {
+      zoomBy(1 / 1.5);
+    } else if (!meta && tab !== 'crop' && e.key === '0') {
+      fitView();
     } else if (e.key === 'Escape') {
       menuOpen = false;
     }
@@ -420,13 +591,14 @@
   let top = $state(0);
   function measure() {
     if (root) top = Math.round(root.getBoundingClientRect().top + window.scrollY);
+    if (stage && view.s > 1) view = clampView(view, stageSize(), art);
   }
 
   onMount(() => {
     measure();
     window.addEventListener('resize', measure);
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    maxEdge = Math.round(Math.min(1600, Math.max(900, Math.max(window.innerWidth, window.innerHeight) * dpr * 0.7)));
+    baseEdge = Math.round(Math.min(1600, Math.max(900, Math.max(window.innerWidth, window.innerHeight) * dpr * 0.7)));
     document.body.classList.add('editor-open');
     const flush = () => { if (dirty) commit(); };
     window.addEventListener('pagehide', flush);
@@ -492,8 +664,9 @@
     class:stale={cooking && tab !== 'crop'}
     bind:this={stage}
     onpointerdown={tab === 'crop' ? undefined : onStageDown}
+    onpointermove={tab === 'crop' ? undefined : onStageMove}
     onpointerup={onStageUp}
-    onpointerleave={onStageUp}
+    onpointercancel={onStageUp}
     oncontextmenu={(e) => e.preventDefault()}
     role="img"
     aria-label="Picture of {title}"
@@ -511,22 +684,20 @@
       </div>
     {:else if shown}
       {#if before && (compare === 'split' || holding)}
-        <img class="pic" src={before} alt="" draggable="false" />
+        <div class="layer" style={compare === 'split' ? `clip-path: inset(0 ${100 - splitPos}% 0 0)` : ''}>
+          <img class="pic" class:zoomed src={before} alt="" draggable="false" style={picStyle} />
+        </div>
       {/if}
       {#if !holding}
-        <img
-          class="pic"
-          src={shown}
-          alt="Your edit"
-          draggable="false"
-          style={compare === 'split' ? `clip-path: inset(0 0 0 ${splitPos}%)` : ''}
-        />
+        <div class="layer" style={compare === 'split' ? `clip-path: inset(0 0 0 ${splitPos}%)` : ''}>
+          <img class="pic" class:zoomed src={shown} alt="Your edit" draggable="false" style={picStyle} onload={onPicLoad} />
+        </div>
       {/if}
       {#if compare === 'split' && !holding}
         <div class="divider" style="left: {splitPos}%"><span class="knob"><Icon name="split" size={16} /></span></div>
-        <span class="tag l">Before</span><span class="tag r">After</span>
+        <span class="tag l">{beforeLabel}</span><span class="tag r">After</span>
       {/if}
-      {#if holding}<span class="tag l">Before</span>{/if}
+      {#if holding}<span class="tag l">{beforeLabel}</span>{/if}
     {:else}
       <div class="empty">{rendering ? 'Rendering…' : 'No render yet'}</div>
     {/if}
@@ -538,12 +709,26 @@
     {#if rendering}
       <div class="jobbar" aria-hidden="true"><span style="width: {Math.max(jobPct, 3)}%"></span></div>
     {/if}
+    {#if tab !== 'crop' && shown}
+      <div class="zoombar" role="group" aria-label="Zoom" onpointerdown={(e) => e.stopPropagation()}>
+        <button class="zb" onclick={(e) => { e.stopPropagation(); zoomBy(1 / 1.5); }} disabled={!zoomed} aria-label="Zoom out">−</button>
+        <button class="zb mid" onclick={(e) => { e.stopPropagation(); zoomed ? fitView() : toggleZoom({ x: 0, y: 0 }); }}
+          title={zoomed ? 'Fit the whole picture' : 'Zoom in to pixels (double-tap)'}>{zoomed ? `${view.s.toFixed(1)}× · Fit` : 'Fit'}</button>
+        <button class="zb" onclick={(e) => { e.stopPropagation(); zoomBy(1.5); }} disabled={view.s >= MAX_ZOOM} aria-label="Zoom in">+</button>
+      </div>
+    {/if}
     {#if tab !== 'crop'}
       <div class="overlay">
         <button class="pill" class:on={compare === 'split'} onclick={(e) => { e.stopPropagation(); compare = compare === 'split' ? 'after' : 'split'; }}
           onpointerdown={(e) => e.stopPropagation()} title="Compare with how this edit started (\)">
           <Icon name="split" size={15} /> Compare
         </button>
+        {#if compareSeq !== null && versionUrl}
+          <button class="pill on-soft" onclick={(e) => { e.stopPropagation(); compareSeq = null; }}
+            onpointerdown={(e) => e.stopPropagation()} title="Compare with how this edit started instead">
+            vs v{compareSeq + 1} <span aria-hidden="true">✕</span>
+          </button>
+        {/if}
         {#if rendering && !cooking}<span class="pill quiet" title="The full-size picture is rendering; the preview is up to date"><span class="spin"></span>Full size {jobPct}%</span>
         {:else if pendingRender && !rendering}<span class="pill quiet"><span class="spin"></span>Saving</span>
         {:else if !previewOk && !rendering}<span class="pill quiet">Full render</span>{/if}
@@ -584,11 +769,11 @@
         Drag a box on the picture and turn it by the knob above it. The framing stays on the same patch of sky as new nights are added.</p>
       <p class="note muted">Cropping re-renders the steps after it, so the other tools catch up after a short wait.</p>
     {:else if tab === 'versions'}
-      <div class="versions">{@render versions()}</div>
       <div class="crop-actions">
         <span class="muted">Edits in one sitting make one version.</span>
         <button class="ghost" onclick={saveVersion} disabled={!dirty && undoStack.length === 0}>Keep as a version</button>
       </div>
+      <div class="versions">{@render versions({ comparing: compareSeq, onCompare: compareVersion })}</div>
     {:else}
       <div class="controls">
         {#each tabControls as def (def.id)}
@@ -839,6 +1024,13 @@
     min-width: 5.2rem;
     justify-content: center;
   }
+  /* Each side of the split is a stage-sized layer, clipped in screen space so
+     the divider stays put while the picture inside it is zoomed and panned. */
+  .layer {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+  }
   .pic {
     position: absolute;
     inset: 0;
@@ -846,6 +1038,49 @@
     height: 100%;
     object-fit: contain;
     pointer-events: none;
+    transform-origin: 50% 50%;
+  }
+  .stage:has(.pic.zoomed) {
+    cursor: grab;
+  }
+  .zoombar {
+    position: absolute;
+    left: 50%;
+    bottom: 0.7rem;
+    transform: translateX(-50%);
+    display: inline-flex;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    background: rgba(8, 12, 24, 0.72);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    z-index: 3;
+  }
+  .zb {
+    appearance: none;
+    border: 0;
+    background: none;
+    color: var(--fg);
+    font: inherit;
+    font-size: 0.85rem;
+    min-height: 0;
+    min-width: 2.1rem;
+    padding: 0.3rem 0.55rem;
+    cursor: pointer;
+    font-variant-numeric: tabular-nums;
+  }
+  .zb.mid {
+    min-width: 3.6rem;
+    border-inline: 1px solid rgba(255, 255, 255, 0.1);
+  }
+  .zb:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+  .pill.on-soft {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: var(--accent);
   }
   .stage.cropping {
     touch-action: auto;
