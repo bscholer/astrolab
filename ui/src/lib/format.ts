@@ -37,6 +37,7 @@ const TEMPLATE_SHORT_NAMES: Record<string, string> = {
   calibrate_register_stack_narrowband: 'Single stack, narrowband',
   stack_per_night: 'Stacked per night',
   stack_per_night_duo: 'Duo-band, per night',
+  stack_mixed: 'Broadband + duo-band',
   hoo_dwarf3_dualband: 'HOO',
   hoo_recombine: 'HOO',
   hso_recombine: 'HSO'

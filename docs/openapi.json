@@ -850,6 +850,21 @@
             "title": "Per Session",
             "type": "boolean"
           },
+          "session_kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "duo",
+                  "broadband"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Kind"
+          },
           "ui_depends_on": {
             "anyOf": [
               {

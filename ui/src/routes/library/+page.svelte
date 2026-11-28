@@ -88,9 +88,12 @@
    *  duo-band data gets the duo recipe (with its palettes), the rest the
    *  per-night one. */
   function recipeFor(filter: string | null | undefined): string {
-    const duo = /ha|oiii|duo|dual|nb|narrow|enhance|extreme/i.test(filter ?? '');
-    const want = duo ? 'stack_per_night_duo' : 'stack_per_night';
+    const want = isDuoBand(filter) ? 'stack_per_night_duo' : 'stack_per_night';
     return !templates || templates.some((t) => t.id === want) ? want : runTemplateId;
+  }
+  /** Duo-band (H-alpha + OIII) or similar narrowband filter; anything else is broadband. */
+  function isDuoBand(filter: string | null | undefined): boolean {
+    return /ha|oiii|duo|dual|nb|narrow|enhance|extreme/i.test(filter ?? '');
   }
   let scanning = $state(false);
   let scanStatus = $state<ScanStatusResponse | null>(null);
@@ -322,7 +325,21 @@
     if (!anchor || s.id === anchor.id) return null;
     const mismatches: string[] = [];
     for (const k of COMPAT_KEYS) {
-      if (s[k] !== anchor[k]) mismatches.push(COMPAT_LABEL[k]);
+      if (s[k] === anchor[k]) continue;
+      // A broadband night and a duo-band night can be merged (the mixed recipe), so they
+      // may differ in filter; two of the same kind may not.
+      if (k === 'filter' && isDuoBand(s.filter) !== isDuoBand(anchor.filter)) continue;
+      mismatches.push(COMPAT_LABEL[k]);
+    }
+    // ...and every other picked night of the same kind has to be on the same filter.
+    if (!mismatches.includes('filter')) {
+      for (const id of selectedSessionIds) {
+        const t = sessionById(id);
+        if (t && t.id !== s.id && isDuoBand(t.filter) === isDuoBand(s.filter) && t.filter !== s.filter) {
+          mismatches.push('filter');
+          break;
+        }
+      }
     }
     if (mismatches.length === 0) return null;
     return `different ${mismatches.join(', ')}`;
@@ -334,6 +351,15 @@
     else next.add(s.id);
     if (selectedSessionIds.size === 0 && next.size === 1) runTemplateId = recipeFor(s.filter);
     selectedSessionIds = next;
+    // Broadband and duo-band nights together: the recipe that merges them. Back to the
+    // single-filter recipe when only one kind is left.
+    const picked = [...next].map(sessionById).filter((x): x is SessionSummary => !!x);
+    const kinds = new Set(picked.map((x) => isDuoBand(x.filter)));
+    if (kinds.size === 2 && (!templates || templates.some((t) => t.id === 'stack_mixed'))) {
+      runTemplateId = 'stack_mixed';
+    } else if (kinds.size === 1 && runTemplateId === 'stack_mixed') {
+      runTemplateId = recipeFor(picked[0].filter);
+    }
     // Hide any open per-session run panel; multi-mode owns the run
     // affordance once anything is checked.
     if (next.size > 0) runOpenSessionId = null;

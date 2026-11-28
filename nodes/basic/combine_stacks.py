@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 
 from nodes._seq_runner import image_ref, quote
 from nodes.base import Node
+from nodes.basic.starsize import fwhm_of_file, sharp_enough
 from server.models import Ref, RunContext
 from server.ports import PortType
 from server.registry import register
@@ -44,6 +45,15 @@ class CombineStacksParams(BaseModel):
         "noise, which accounts for both exposure length and frame count; 'nbstack' by "
         "frame count only.",
         json_schema_extra={"ui_section": "advanced"},
+    )
+    soft_night_ratio: float = Field(
+        default=1.5,
+        ge=0.0,
+        description="Leave out a night whose stars are more than this many times as wide "
+        "as the sharpest night's. A soft night (poor seeing, focus drift, heavy "
+        "resampling) adds little depth but blurs every star, and noise weighting "
+        "trusts it because resampling smooths its noise. 0 keeps every night.",
+        json_schema_extra={"ui_section": "advanced", "hash_precision": 2},
     )
     min_for_rejection: int = Field(
         default=5,
@@ -74,7 +84,7 @@ class CombineStacksParams(BaseModel):
 @register("combine_stacks")
 class CombineStacksNode(Node[CombineStacksParams]):
     id = "combine_stacks"
-    version = 5
+    version = 6
     tier = "keep"
     uses_siril = True
 
@@ -94,6 +104,7 @@ class CombineStacksNode(Node[CombineStacksParams]):
         out_image = out_dir_path / "image.fit"
         if not images:
             raise RuntimeError("combine_stacks: no stacks to combine")
+        images = drop_soft_nights(images, params.soft_night_ratio, ctx)
         work = out_dir_path / "_combine"
         work.mkdir(parents=True, exist_ok=True)
         if len(images) == 1:
@@ -115,11 +126,11 @@ class CombineStacksNode(Node[CombineStacksParams]):
         aligners = {
             "plate solving": [
                 "seqplatesolve night -nocache -force",
-                f"seqapplyreg night -framing={params.framing}",
+                f"seqapplyreg night -framing={_siril_framing(params.framing)}",
             ],
             "star matching": [
                 "register night -2pass",
-                f"seqapplyreg night -framing={params.framing}",
+                f"seqapplyreg night -framing={_siril_framing(params.framing)}",
             ],
         }
         errors: list[str] = []
@@ -157,6 +168,25 @@ class CombineStacksNode(Node[CombineStacksParams]):
         shutil.rmtree(work, ignore_errors=True)
         ctx.progress(1.0, f"combine_stacks: combined {len(images)} stacks")
         return {"image": image_ref(out_image)}
+
+
+def drop_soft_nights(images: list[Ref], ratio: float, ctx: RunContext) -> list[Ref]:
+    """The stacks whose stars are within `ratio` of the sharpest night's."""
+    if ratio <= 1 or len(images) < 2:
+        return images
+    widths = [fwhm_of_file(Path(ref.path)) for ref in images]
+    keep = sharp_enough(widths, ratio)
+    if all(keep):
+        return images
+    shown = ", ".join("?" if w is None else f"{w:.1f}" for w in widths)
+    left = [i + 1 for i, k in enumerate(keep) if not k]
+    ctx.progress(0.05, f"combine_stacks: leaving out soft night(s) {left} (star widths {shown} px)")
+    return [ref for ref, k in zip(images, keep, strict=True) if k]
+
+
+def _siril_framing(framing: str) -> str:
+    """Siril calls the first stack's own frame 'current'; it has no 'first'."""
+    return "current" if framing == "first" else framing
 
 
 def solved_upright(path: Path) -> bool:
