@@ -1,0 +1,283 @@
+id: stack_mixed
+version: 1
+description: |
+  Broadband and duo-band nights of one target, merged into one picture.
+
+  A one-shot-color scope with a broadband filter (the DWARF's "Astro" filter)
+  and a duo-band one (H-alpha + OIII) sees two different skies. Broadband has
+  natural star color, a galaxy's continuum, and the dust and reflection
+  nebulosity a duo-band filter blocks. Duo-band has the emission lines at far
+  better contrast, but white-ish stars and nothing else. This pipeline stacks
+  each kind its own way and puts the two on one picture.
+
+  Broadband nights (session_kind: broadband) go through the stack_per_night
+  chain: calibrate, debayer, register, stack, one stack per night. Duo-band
+  nights (session_kind: duo) go through the stack_per_night_duo chain: calibrate
+  without debayering, split into H-alpha and OIII, stack each, pack into one
+  image per night. Each kind is joined by its own combine_stacks. Every per-night
+  step has the same settings as in those templates, so a night already stacked
+  by them is a cache hit here, and the other way round.
+
+  broadband_blend then plate-solves the duo-band stack onto the broadband grid
+  and blends them in linear light, one of two ways (its `mode`):
+    ha_rgb    the broadband picture with the emission lines added: H-alpha to
+              red, OIII to green and blue. Stars and galaxy keep their natural
+              color. Where to start for a galaxy with H-II regions (Triangulum).
+    hoo_rgb   the nebula colored as HOO from the duo-band data, the stars from
+              the broadband data. Where to start for an emission nebula (the
+              Wizard); turn color_balance off with it, or SCNR eats the OIII.
+
+  The finishing steps are the same as in the other per-night templates. The
+  Color tab's HOO controls are not here: the blend does the coloring.
+
+  Needs at least one night of each kind. Inputs the Job must supply, per night:
+    convert_bb@<session>.lights   a broadband night's raw subs
+    calibrate_bb@<session>.dark   its matched master darks
+    convert_nb@<session>.lights   a duo-band night's raw subs
+    calibrate_nb@<session>.dark   its matched master darks
+
+nodes:
+  # ---- broadband nights ------------------------------------------------------
+  - id: convert_bb
+    per_session: true
+    session_kind: broadband
+    kind: convert_lights
+    params:
+      basename: light
+      fitseq: false
+
+  - id: calibrate_bb
+    per_session: true
+    session_kind: broadband
+    kind: calibrate
+    params:
+      input_basename: light
+      fitseq: false
+    inputs:
+      sequence: convert_bb.sequence
+
+  - id: resample_bb
+    per_session: true
+    session_kind: broadband
+    kind: seq_resample
+    params:
+      input_basename: pp_light
+      fitseq: false
+      enabled: false
+    inputs:
+      sequence: calibrate_bb.sequence
+
+  - id: offset_bb
+    per_session: true
+    session_kind: broadband
+    kind: seq_offset
+    params:
+      input_basename: rs_pp_light
+      fitseq: false
+      pedestal: 0.01
+    inputs:
+      sequence: resample_bb.sequence
+
+  - id: bg_extract_bb
+    per_session: true
+    session_kind: broadband
+    kind: seq_bg_extract
+    params:
+      input_basename: rs_pp_light
+      fitseq: false
+      degree: 1
+      samples: 10
+    inputs:
+      sequence: offset_bb.sequence
+
+  - id: register_bb
+    per_session: true
+    session_kind: broadband
+    kind: seq_register
+    params:
+      input_basename: bkg_rs_pp_light
+      fitseq: false
+      method: platesolve
+    inputs:
+      sequence: bg_extract_bb.sequence
+
+  - id: stack_bb
+    per_session: true
+    session_kind: broadband
+    kind: seq_stack
+    params:
+      input_basename: r_bkg_rs_pp_light
+      fitseq: false
+      method: rej
+    inputs:
+      sequence: register_bb.sequence
+
+  - id: combine_bb
+    kind: combine_stacks
+    # The broadband nights on one grid.
+    inputs:
+      images: stack_bb.image
+
+  # ---- duo-band nights -------------------------------------------------------
+  - id: convert_nb
+    per_session: true
+    session_kind: duo
+    kind: convert_lights
+    params:
+      basename: light
+      fitseq: false
+
+  - id: calibrate_nb
+    per_session: true
+    session_kind: duo
+    kind: calibrate
+    params:
+      input_basename: light
+      fitseq: false
+      cfa: true
+      equalize_cfa: true
+      # The Bayer pattern must stay intact: the split into H-alpha and OIII reads it.
+      debayer: false
+      cosmetic: true
+    inputs:
+      sequence: convert_nb.sequence
+
+  - id: offset_nb
+    per_session: true
+    session_kind: duo
+    kind: seq_offset
+    params:
+      input_basename: pp_light
+      fitseq: false
+      pedestal: 0.01
+    inputs:
+      sequence: calibrate_nb.sequence
+
+  - id: extract_nb
+    per_session: true
+    session_kind: duo
+    kind: narrowband_extract
+    params:
+      input_basename: pp_light
+      fitseq: false
+      shared_registration: true
+    inputs:
+      sequence: offset_nb.sequence
+
+  - id: pack_nb
+    per_session: true
+    session_kind: duo
+    kind: narrowband_pack
+    inputs:
+      ha: extract_nb.ha
+      oiii: extract_nb.oiii
+
+  - id: combine_nb
+    kind: combine_stacks
+    # The duo-band nights on one grid: red H-alpha, green and blue OIII.
+    inputs:
+      images: pack_nb.image
+
+  # ---- one picture -----------------------------------------------------------
+  - id: blend
+    kind: broadband_blend
+    params:
+      mode: ha_rgb
+    inputs:
+      broadband: combine_bb.image
+      narrowband: combine_nb.image
+
+  - id: crop
+    kind: crop
+    params:
+      enabled: true
+      threshold: 0.001
+      padding: 0
+    inputs:
+      image: blend.image
+
+  - id: graxpert_bg
+    kind: graxpert
+    params:
+      enabled: false
+      mode: bg_extract
+      smoothing: 0.0
+      correction: Subtraction
+    inputs:
+      image: crop.image
+
+  - id: graxpert_denoise
+    kind: graxpert
+    params:
+      enabled: false
+      mode: denoise
+      strength: 0.5
+    inputs:
+      image: graxpert_bg.image
+
+  - id: color_balance
+    kind: color_balance
+    # SCNR green, as for any one-shot-color broadband picture. Turn it off with
+    # blend.mode hoo_rgb, whose OIII would be taken for a green cast.
+    params:
+      enabled: true
+      amount: 0.85
+    inputs:
+      image: graxpert_denoise.image
+
+  - id: auto_bp_shift
+    kind: auto_bp_shift
+    params:
+      enabled: true
+      clip_fraction: 0.01
+    inputs:
+      image: color_balance.image
+
+  - id: stretch
+    kind: stretch
+    params:
+      method: autostretch
+      target_bg: 0.05
+      saturation: 1.1
+    inputs:
+      image: auto_bp_shift.image
+
+  - id: starnet_extract
+    kind: starnet_extract
+    params:
+      enabled: false
+    inputs:
+      image: stretch.image
+
+  - id: starnet_replace
+    kind: starnet_replace
+    params:
+      enabled: false
+    inputs:
+      starless: starnet_extract.starless
+      stars: starnet_extract.stars
+    ui_depends_on: starnet_extract
+
+  - id: starnet_recombine
+    kind: starnet_recombine
+    params:
+      enabled: true
+      blend: add
+    inputs:
+      starless: starnet_extract.starless
+      stars: starnet_replace.image
+    ui_depends_on: starnet_replace
+
+  - id: save
+    kind: save_image
+    inputs:
+      image: starnet_recombine.image
+
+outputs:
+  image: save.image
+  stacked: blend.image
+  stretched: stretch.image
+  cropped: crop.image
+  starless: starnet_extract.starless
+  stars: starnet_replace.image
+  recombined: starnet_recombine.image

@@ -71,6 +71,12 @@ class NodeSpec(BaseModel):
     so its port must be list-typed. Parameter overrides keyed by the plain id apply
     to every copy."""
 
+    session_kind: Literal["duo", "broadband"] | None = None
+    """With per_session: run only for sessions of this kind. A duo-band (H-alpha + OIII)
+    session is 'duo'; any other filter is 'broadband'. None runs for every session.
+    A shared node that reads such a node's output gets the list from that kind's
+    sessions only."""
+
     ui_depends_on: str | None = None
     """UI-only visibility gate: id of another node in the same template
     whose `enabled` param must be true for this node to render in the

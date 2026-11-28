@@ -150,19 +150,43 @@ def planned_nodes(template: Template, job: Job) -> tuple[int, int]:
     return len(expanded.nodes), max(1, nights)
 
 
+def session_kinds(template: Template, job: Job) -> dict[str, str]:
+    """Which kind ('duo' or 'broadband') each session of a job is, from its inputs.
+
+    A session has the kind of the per-session nodes the job gave it external inputs for,
+    eg 'convert_bb@42.lights' makes session 42 broadband.
+    """
+    kinds: dict[str, str] = {}
+    for n in template.nodes:
+        if n.per_session and n.session_kind:
+            for key in job.inputs:
+                head = key.split(".", 1)[0]
+                if head.startswith(f"{n.id}@"):
+                    kinds[head.split("@", 1)[1]] = n.session_kind
+    return kinds
+
+
 def expand_per_session(template: Template, job: Job) -> Template:
     """Copy each per_session node once per session in the job.
 
     Copies are '<id>@<key>', wired to the copies of their per-session sources. A shared
-    node that reads a per-session output gets a list of every copy's output. Templates
-    without per-session nodes come back unchanged.
+    node that reads a per-session output gets a list of every copy's output. A node with a
+    session_kind is copied only for sessions of that kind. Templates without per-session
+    nodes come back unchanged.
     """
-    per = {n.id for n in template.nodes if n.per_session}
+    per = {n.id: n for n in template.nodes if n.per_session}
     if not per:
         return template
     keys = session_keys(job)
     if not keys:
-        raise RunError(per.pop(), "per-session template but the job has no per-session inputs")
+        raise RunError(
+            next(iter(per)), "per-session template but the job has no per-session inputs"
+        )
+    kinds = session_kinds(template, job)
+
+    def keys_for(nid: str) -> list[str]:
+        want = per[nid].session_kind
+        return keys if want is None else [k for k in keys if kinds.get(k) == want]
 
     def one(src: str, key: str) -> str:
         nid, port = src.split(".", 1)
@@ -171,12 +195,16 @@ def expand_per_session(template: Template, job: Job) -> Template:
     nodes = []
     for n in template.nodes:
         if n.id in per:
-            for key in keys:
+            mine = keys_for(n.id)
+            if not mine:
+                raise RunError(n.id, f"no {n.session_kind or 'matching'} sessions in this job")
+            for key in mine:
                 nodes.append(
                     n.model_copy(
                         update={
                             "id": f"{n.id}@{key}",
                             "per_session": False,
+                            "session_kind": None,
                             "inputs": {p: one(src, key) for p, src in n.inputs.items()},
                         }
                     )
@@ -185,7 +213,8 @@ def expand_per_session(template: Template, job: Job) -> Template:
             inputs: dict[str, str | list[str]] = {}
             for port, src in n.inputs.items():
                 if isinstance(src, str) and src.split(".", 1)[0] in per:
-                    inputs[port] = [one(src, key) for key in keys]
+                    nid = src.split(".", 1)[0]
+                    inputs[port] = [one(src, key) for key in keys_for(nid)]
                 else:
                     inputs[port] = src
             nodes.append(n.model_copy(update={"inputs": inputs}))

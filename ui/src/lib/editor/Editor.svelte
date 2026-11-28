@@ -243,7 +243,7 @@
     convert: 'Reading frames', calibrate: 'Calibrating', register: 'Aligning', offset: 'Leveling frames',
     resample: 'Resampling', bg_extract: 'Flattening frames', extract: 'Splitting H-alpha and OIII',
     pack: 'Packing channels', narrowband_extract: 'Splitting channels', narrowband_compose: 'Composing channels',
-    stack: 'Stacking', combine: 'Combining nights', crop: 'Cropping', frame: 'Cropping',
+    stack: 'Stacking', combine: 'Combining nights', blend: 'Blending broadband and duo-band', crop: 'Cropping', frame: 'Cropping',
     graxpert_bg: 'Removing gradient', graxpert_denoise: 'Reducing noise',
     channel_map: 'Coloring', color_balance: 'Balancing color', auto_bp_shift: 'Setting black point',
     stretch: 'Stretching', starnet_extract: 'Finding stars', starnet_replace: 'Rebuilding stars',
@@ -251,7 +251,8 @@
   };
   const runningLabel = $derived.by(() => {
     const id = Object.keys(nodeStatus).find((k) => nodeStatus[k] === 'running');
-    return id ? (STEP_LABEL[id.split('@')[0]] ?? 'Rendering') : 'Rendering';
+    // 'convert_bb@12' is the broadband night's 'convert', 'combine_nb' the duo-band 'combine'.
+    return id ? (STEP_LABEL[id.split('@')[0].replace(/_(bb|nb)$/, '')] ?? 'Rendering') : 'Rendering';
   });
 
   const baseKey = $derived(`${project.current_job_id}:${cooking ? 'c' : 'b'}:${rendering ? 'r' : 'd'}`);

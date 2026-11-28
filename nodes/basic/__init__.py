@@ -1,4 +1,5 @@
 from . import auto_bp_shift as _auto_bp_shift  # noqa: F401  registers on import
+from . import broadband_blend as _broadband_blend  # noqa: F401  registers on import
 from . import calibrate as _calibrate  # noqa: F401  registers on import
 from . import channel_map as _channel_map  # noqa: F401  registers on import
 from . import color_balance as _color_balance  # noqa: F401  registers on import

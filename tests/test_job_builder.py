@@ -476,3 +476,57 @@ def test_old_and_new_dwarf3_instrument_names_stack_together(db, tmp_path: Path) 
     for sid in (1, 2):
         _set_calibration_match(db, session_id=sid, master_id=1)
     build_from_sessions(db, [1, 2], load_template("stack_per_night"))
+
+
+# ---- mixed broadband and duo-band nights (stack_mixed) --------------------------------------
+
+
+def _mixed_db(db, tmp_path: Path, filters: dict[int, str], **over) -> None:
+    for sid, flt in filters.items():
+        _seed_session(
+            db, session_id=sid, folder=tmp_path / f"n{sid}", filter_name=flt, n_frames=5, **over
+        )
+    _seed_master_dark(db, master_id=1, path=tmp_path / "masters" / "dark.fit")
+    for sid in filters:
+        _set_calibration_match(db, session_id=sid, master_id=1)
+
+
+def test_mixed_template_gives_each_night_the_inputs_of_its_own_kind(db, tmp_path: Path) -> None:
+    _mixed_db(db, tmp_path, {1: "Astro", 2: "Astro", 3: "HaOIII"})
+    job = build_from_sessions(db, [1, 2, 3], load_template("stack_mixed"))
+    lights = {k for k in job.inputs if ".lights" in k}
+    assert lights == {"convert_bb@1.lights", "convert_bb@2.lights", "convert_nb@3.lights"}
+    assert {k for k in job.inputs if ".dark" in k} == {
+        "calibrate_bb@1.dark", "calibrate_bb@2.dark", "calibrate_nb@3.dark",
+    }
+    assert set(job.param_overrides) == {"calibrate_bb@1", "calibrate_bb@2", "calibrate_nb@3"}
+
+
+def test_mixed_template_needs_both_kinds(db, tmp_path: Path) -> None:
+    _mixed_db(db, tmp_path, {1: "Astro", 2: "Astro"})
+    with pytest.raises(IncompatibleSessions, match="broadband and duo-band"):
+        build_from_sessions(db, [1, 2], load_template("stack_mixed"))
+
+
+def test_mixed_template_still_wants_one_filter_within_a_kind(db, tmp_path: Path) -> None:
+    _mixed_db(db, tmp_path, {1: "Astro", 2: "IRCUT", 3: "HaOIII"})
+    with pytest.raises(IncompatibleSessions, match="filter"):
+        build_from_sessions(db, [1, 2, 3], load_template("stack_mixed"))
+
+
+def test_mixed_template_still_wants_one_scope_and_gain(db, tmp_path: Path) -> None:
+    _seed_session(db, session_id=1, folder=tmp_path / "n1", filter_name="Astro", n_frames=5)
+    _seed_session(
+        db, session_id=2, folder=tmp_path / "n2", filter_name="HaOIII", n_frames=5, gain=90
+    )
+    _seed_master_dark(db, master_id=1, path=tmp_path / "masters" / "dark.fit")
+    for sid in (1, 2):
+        _set_calibration_match(db, session_id=sid, master_id=1)
+    with pytest.raises(IncompatibleSessions, match="gain"):
+        build_from_sessions(db, [1, 2], load_template("stack_mixed"))
+
+
+def test_other_templates_still_reject_mixed_filters(db, tmp_path: Path) -> None:
+    _mixed_db(db, tmp_path, {1: "Astro", 2: "HaOIII"})
+    with pytest.raises(IncompatibleSessions, match="filter"):
+        build_from_sessions(db, [1, 2], load_template("stack_per_night"))

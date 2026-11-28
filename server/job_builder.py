@@ -431,14 +431,36 @@ def _build_per_session(
     the same cache keys, so a night auto-stack already stacked is a cache hit.
     """
     sessions = _load_sessions(conn, session_ids)
-    if len(sessions) > 1:
+    by_id = {r["id"]: r for r in sessions}
+    kinded = any(n.session_kind for n in template.nodes if n.per_session)
+    kind_of = {sid: _session_kind(by_id[sid]["filter"]) for sid in session_ids}
+    if kinded:
+        # Broadband and duo-band nights share a scope, gain and binning but not a
+        # filter; within a kind the filter has to agree too.
+        if len(sessions) > 1:
+            _assert_compatible(sessions, ignore=("filter",))
+        for kind in {"duo", "broadband"}:
+            same = [by_id[sid] for sid in session_ids if kind_of[sid] == kind]
+            if len(same) > 1:
+                _assert_compatible(same)
+        if len(set(kind_of.values())) < 2:
+            only = next(iter(kind_of.values()))
+            raise IncompatibleSessions(
+                f"this pipeline merges broadband and duo-band nights, but all of these are {only}; "
+                "use the single-filter pipeline for them"
+            )
+    elif len(sessions) > 1:
         _assert_compatible(sessions)
-    per = [n.model_copy(update={"per_session": False}) for n in template.nodes if n.per_session]
-    sub = Template(id=template.id, version=template.version, nodes=per)
     inputs: dict[str, Ref | list[Ref]] = {}
     overrides: dict[str, dict[str, Any]] = {}
     used: list[int] = []
     for sid in session_ids:
+        per = [
+            n.model_copy(update={"per_session": False, "session_kind": None})
+            for n in template.nodes
+            if n.per_session and (n.session_kind is None or n.session_kind == kind_of[sid])
+        ]
+        sub = Template(id=template.id, version=template.version, nodes=per)
         try:
             one = build_from_sessions(conn, [sid], sub, cal)
         except TooFewFrames:
@@ -454,6 +476,11 @@ def _build_per_session(
             f"none of sessions {session_ids} has the {MIN_FRAMES_FOR_STACK} light "
             "frames a stack needs"
         )
+    if kinded and len({kind_of[sid] for sid in used}) < 2:
+        raise TooFewFrames(
+            "the broadband and duo-band nights each need at least one night with "
+            f"{MIN_FRAMES_FOR_STACK} light frames; only {sorted({kind_of[sid] for sid in used})} do"
+        )
     return Job(
         template_id=template.id,
         template_version=template.version,
@@ -463,6 +490,13 @@ def _build_per_session(
         inputs=inputs,
         param_overrides=overrides,
     )
+
+
+def _session_kind(filter_name: str | None) -> str:
+    """'duo' for a duo-band (H-alpha + OIII) filter, 'broadband' for any other."""
+    from .recipes import is_duo
+
+    return "duo" if is_duo(filter_name) else "broadband"
 
 
 def _dark_bin_meta(
@@ -554,9 +588,9 @@ def canon_instrument(name: str) -> str:
     return name.replace(" ", "").upper().replace("III", "3")
 
 
-def _assert_compatible(sessions: list[sqlite3.Row]) -> None:
+def _assert_compatible(sessions: list[sqlite3.Row], ignore: tuple[str, ...] = ()) -> None:
     """Raise IncompatibleSessions if the bundle disagrees on any
-    COMPAT_FIELDS value."""
+    COMPAT_FIELDS value (except those in `ignore`)."""
     head = sessions[0]
     conflicts: list[str] = []
 
@@ -566,6 +600,8 @@ def _assert_compatible(sessions: list[sqlite3.Row]) -> None:
         return a == b
 
     for field in COMPAT_FIELDS:
+        if field in ignore:
+            continue
         head_val = head[field]
         for s in sessions[1:]:
             if not same(field, s[field], head_val):
