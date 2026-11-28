@@ -103,6 +103,7 @@ from server.catalog.sky_match import (
 )
 from server.catalog.triage import live_rescue_share
 from server.curator import Curator, purged_names
+from server.demo import ReadOnlyDemoMiddleware, is_demo
 from server.endpoints import (
     StatusHint,
     ToolAnnotations,
@@ -216,6 +217,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         project_manager.rehydrate()
     except Exception:  # pragma: no cover
         log.exception("project rehydrate failed; continuing with empty state")
+    if is_demo():
+        # Read-only demo: no scope, NAS, scheduler or network workers, only the warm-up.
+        threading.Thread(target=_warm_caches, name="warm-caches", daemon=True).start()
+        yield
+        job_manager.shutdown(wait=False)
+        return
     _bootstrap_capture_root()
     _bootstrap_scope_settings()
     if os.environ.get("ASTROLAB_SCOPE_MIRROR", "1") == "1":
@@ -313,6 +320,8 @@ def _bootstrap_capture_root() -> None:
 telemetry.setup("astrolab")
 app = FastAPI(title="astrolab", version="0.1.0", lifespan=lifespan)
 telemetry.instrument_app(app)
+if is_demo():
+    app.add_middleware(ReadOnlyDemoMiddleware)
 
 # Phase 1 dev: SvelteKit dev server runs on a different port. Allow it through
 # CORS. Tighten or drop once the static build is mounted under the same origin.
