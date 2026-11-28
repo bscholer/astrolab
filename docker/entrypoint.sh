@@ -28,11 +28,14 @@ ok "/data ready"
 # ---------------------------------------------------------------------------
 STARNET_BIN="${ASTROLAB_STARNET_BIN:-/data/tools/starnet/starnet++}"
 STARNET_DIR="$(dirname "$STARNET_BIN")"
-STARNET_ZIP_URL="https://starnetastro.com/wp-content/uploads/2022/03/StarNetv2CLI_linux.zip"
+# StarNet2 (2.x). The old StarNet++ v2 zip under wp-content/uploads is gone
+# (502); this is the current download. The package unpacks into one folder.
+STARNET_ZIP_URL="${ASTROLAB_STARNET_URL:-https://download.starnetastro.com/starnet2_linux_2.6.2-0241_ORT_x64_cli.zip}"
+STARNET2_BIN="$STARNET_DIR/starnet2"
 
 if [[ "${ASTROLAB_ENABLE_STARNET:-0}" == "1" ]]; then
-    if [[ -x "$STARNET_BIN" ]]; then
-        ok "StarNet++ already present at $STARNET_BIN"
+    if [[ -x "$STARNET_BIN" || -x "$STARNET2_BIN" ]]; then
+        ok "StarNet already present in $STARNET_DIR"
     else
         step "downloading StarNet++ v2 (ASTROLAB_ENABLE_STARNET=1)"
         mkdir -p "$STARNET_DIR"
@@ -40,21 +43,22 @@ if [[ "${ASTROLAB_ENABLE_STARNET:-0}" == "1" ]]; then
         if curl -fL --progress-bar -o "$tmpzip" "$STARNET_ZIP_URL"; then
             unzip -q -o "$tmpzip" -d "$STARNET_DIR"
             rm -f "$tmpzip"
-            # Some zips nest under StarNetv2CLI_linux/, others extract flat. Flatten.
-            if [[ -d "$STARNET_DIR/StarNetv2CLI_linux" ]]; then
-                mv "$STARNET_DIR/StarNetv2CLI_linux/"* "$STARNET_DIR/"
-                rmdir "$STARNET_DIR/StarNetv2CLI_linux"
+            # The package nests under one folder; flatten it. The binary, its
+            # weights and lib/ have to stay together.
+            nested="$(find "$STARNET_DIR" -mindepth 1 -maxdepth 1 -type d ! -name lib | head -n 1)"
+            if [[ -n "$nested" && ! -e "$STARNET_DIR/starnet2" && ! -e "$STARNET_DIR/starnet++" ]]; then
+                cp -a "$nested/." "$STARNET_DIR/" && rm -rf "$nested"
             fi
-            chmod +x "$STARNET_BIN" 2>/dev/null || true
-            if [[ -x "$STARNET_BIN" ]]; then
-                ok "StarNet++ installed at $STARNET_BIN"
+            chmod +x "$STARNET_BIN" "$STARNET2_BIN" 2>/dev/null || true
+            if [[ -x "$STARNET_BIN" || -x "$STARNET2_BIN" ]]; then
+                ok "StarNet installed in $STARNET_DIR"
             else
-                err "StarNet++ extracted but no binary at $STARNET_BIN — star removal nodes will fail"
+                err "StarNet extracted but no starnet2 or starnet++ in $STARNET_DIR — star removal nodes will fail"
             fi
         else
             rm -f "$tmpzip"
             warn "could not fetch StarNet++ from $STARNET_ZIP_URL"
-            warn "star removal nodes will fail until the binary is placed at $STARNET_BIN"
+            warn "star removal nodes will fail until starnet2 is placed in $STARNET_DIR"
         fi
     fi
 fi

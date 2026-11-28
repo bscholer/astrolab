@@ -13,9 +13,16 @@ pipeline. Disabled by default; when off, starless = input and stars = a
 zero-filled FITS of the same shape, which keeps recombine's identity
 math correct.
 
-Binary location: $ASTROLAB_STARNET_BIN, then ~/tools/starnet/starnet++,
-then $PATH. Whatever directory the binary lives in is added to
-LD_LIBRARY_PATH so the shipped libtensorflow_framework.so.2 resolves.
+Two generations of the CLI work. The old StarNet++ v2 is `starnet++ in out
+stride` with TensorFlow libraries beside the binary. StarNet2 (the current
+download, 2.x) is `starnet2 --input in --output out --stride N` with ONNX
+weights beside the binary and its libraries in lib/. Which one runs is told
+by the binary's name.
+
+Binary location: $ASTROLAB_STARNET_BIN (or a `starnet2` in the same
+directory when that file is missing, so a pointer to the old name still
+finds the new one), then ~/tools/starnet/starnet++ or starnet2, then $PATH.
+The binary's directory, and its lib/ if it has one, go on LD_LIBRARY_PATH.
 """
 
 from __future__ import annotations
@@ -111,9 +118,9 @@ class StarnetExtractNode(Node[StarnetExtractParams]):
         binary = _locate_binary()
         if binary is None:
             raise RuntimeError(
-                "starnet_extract: starnet++ binary not found. Place the "
-                "Linux package contents at ~/tools/starnet/ (with the .pb "
-                "models alongside the binary) or set ASTROLAB_STARNET_BIN."
+                "starnet_extract: starnet++/starnet2 binary not found. Place the "
+                "Linux package contents at ~/tools/starnet/ (the model weights "
+                "and lib/ alongside the binary) or set ASTROLAB_STARNET_BIN."
             )
 
         # FITS -> 16-bit TIFF for StarNet. Track the channel layout so we
@@ -129,14 +136,12 @@ class StarnetExtractNode(Node[StarnetExtractParams]):
         starnet_dir = binary.parent.resolve()
         env = os.environ.copy()
         prev_lib = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = f"{starnet_dir}:{prev_lib}" if prev_lib else str(starnet_dir)
+        libs = [str(starnet_dir)]
+        if (starnet_dir / "lib").is_dir():
+            libs.append(str(starnet_dir / "lib"))
+        env["LD_LIBRARY_PATH"] = ":".join([*libs, prev_lib] if prev_lib else libs)
 
-        cmd = [
-            str(binary),
-            str(in_tiff.resolve()),
-            str(out_tiff.resolve()),
-            str(params.stride),
-        ]
+        cmd = _command(binary, in_tiff.resolve(), out_tiff.resolve(), params.stride)
 
         ctx.progress(0.2, "starnet_extract: running starnet++")
         # StarNet++ prints 'Total iterations = N' once and then per-tile
@@ -240,17 +245,35 @@ def _tiff_uint16_to_fits_array(src: Path, layout: _Layout, dtype: np.dtype) -> n
 # ---- io / locate -------------------------------------------------------------
 
 
+def _is_starnet2(binary: Path) -> bool:
+    """The current CLI is named starnet2; the old one starnet++ (or starnet)."""
+    return binary.name.startswith("starnet2")
+
+
+def _command(binary: Path, src: Path, dst: Path, stride: int) -> list[str]:
+    if _is_starnet2(binary):
+        # StarNet2 wants an even stride; the node's range is all even values
+        # when it is rounded down.
+        return [str(binary), "--input", str(src), "--output", str(dst),
+                "--stride", str(stride - stride % 2), "--quiet"]
+    return [str(binary), str(src), str(dst), str(stride)]
+
+
 def _locate_binary() -> Path | None:
     override = os.environ.get("ASTROLAB_STARNET_BIN")
     if override:
         p = Path(override).expanduser()
-        return p if p.is_file() else None
+        if p.is_file():
+            return p
+        sibling = p.with_name("starnet2")
+        return sibling if sibling.is_file() else None
 
-    layout = Path.home() / "tools" / "starnet" / "starnet++"
-    if layout.is_file():
-        return layout
+    for name in ("starnet++", "starnet2"):
+        layout = Path.home() / "tools" / "starnet" / name
+        if layout.is_file():
+            return layout
 
-    found = shutil.which("starnet++") or shutil.which("starnet")
+    found = shutil.which("starnet2") or shutil.which("starnet++") or shutil.which("starnet")
     return Path(found) if found else None
 
 
