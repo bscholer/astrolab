@@ -7,8 +7,8 @@
     3. Notes block.
     4. Pipeline accordion: one PipelineRow per visible node.
     5. Error box (when the active job errored).
-    6. HistoryStrip: horizontal scroll rail + publish toggles.
-    7. CompareController: rendered outside .project-root for backdrop coverage.
+    6. The editor's Versions tab (VersionList): one row per version. Compare
+       lives in the editor, on the picture.
 
   Edits debounce 350ms then PATCH the project. The active job is the
   current_seq's job_id; we tear down/rebind the WS subscription whenever
@@ -33,10 +33,8 @@
   import { createPipelineState } from '$lib/projects/usePipelineState.svelte';
   import { createJobSubscription } from '$lib/projects/useJobSubscription.svelte';
   import { createPatchQueue } from '$lib/projects/usePatchQueue.svelte';
-  import { createCompareSlots } from '$lib/projects/useCompareSlots.svelte';
-  import HistoryStrip from '$lib/projects/HistoryStrip.svelte';
+  import VersionList from '$lib/projects/VersionList.svelte';
   import PipelineRow from '$lib/projects/PipelineRow.svelte';
-  import CompareController from '$lib/projects/CompareController.svelte';
   import Editor from '$lib/editor/Editor.svelte';
   import MoreData from '$lib/MoreData.svelte';
   import type { MasterAdviceRow } from '$lib/api';
@@ -87,7 +85,6 @@
       () => (advice = null)
     );
   });
-  const compare = createCompareSlots(() => project);
 
   const id = $derived($page.params.id ?? '');
 
@@ -847,17 +844,8 @@
       : null}
     onUpgrade={upgradeTemplate}
   >
-    {#snippet versions()}
-      <HistoryStrip
-        project={project!}
-        compareA={compare.compareA}
-        compareB={compare.compareB}
-        compareLoading={compare.compareLoading}
-        onRevert={revertTo}
-        onToggleCompareSlot={compare.toggleCompareSlot}
-        onOpenCompare={() => { compare.compareOpen = true; }}
-        onClearCompare={compare.clear}
-      />
+    {#snippet versions({ comparing, onCompare })}
+      <VersionList project={project!} {comparing} onRevert={revertTo} {onCompare} />
     {/snippet}
   </Editor>
 {/if}
@@ -1126,15 +1114,6 @@
     {/if}
   {/if}
 </div>
-
-<CompareController
-  {project}
-  compareA={compare.compareA}
-  compareB={compare.compareB}
-  compareOpen={compare.compareOpen}
-  comparePreviews={compare.comparePreviews}
-  onClose={() => { compare.compareOpen = false; }}
-/>
 
 {#if manageOpen && project}
   {@const projectCanonical = project.display?.canonical ?? null}

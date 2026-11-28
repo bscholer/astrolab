@@ -1,6 +1,6 @@
 /**
  * Regression specs for the design-polish pass covering:
- *   - 44px tap-target expansion on publish-toggle and compare-toggle
+ *   - 44px tap-target expansion on publish-toggle
  *   - Responsive jobs table (mobile: 3 cols; desktop: 5 cols)
  *   - Compare slider auto-focus on mount
  *   - NodeParamsForm tooltip right-anchored on mobile
@@ -100,18 +100,6 @@ test.describe('project detail page', () => {
     // the inset shorthand resolves to a negative value (shrinks inward = expands outward).
     // inset: -12px → "top right bottom left" all -12px
     expect(beforeInset.inset).toContain('-12px');
-  });
-
-  test('compare-toggle ::before expands hit area', async ({ page }) => {
-    const toggleCount = await page.locator('.compare-toggle').count();
-    if (toggleCount === 0) return;
-
-    const toggle = page.locator('.compare-toggle').first();
-    const beforeInset = await toggle.evaluate((el) => {
-      const style = getComputedStyle(el, '::before');
-      return style.inset;
-    });
-    expect(beforeInset).toContain('-12px');
   });
 });
 
