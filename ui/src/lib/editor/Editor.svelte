@@ -106,6 +106,20 @@
     draft = clone(serverDraft);
   });
 
+  // The preview is made from the output of the step before the finishing
+  // chain. An edit to a step at or before that one makes the preview stale
+  // until the step is re-made; an edit to the finishing chain (color, light,
+  // stretch, stars) does not, since the preview runs those itself. Only the
+  // first kind should ever show the "rendering" state on the picture. Starts
+  // true: a render already running when the editor opens is of unknown kind.
+  let baseDirty = $state(true);
+  $effect(() => {
+    if (!rendering) baseDirty = false;
+  });
+  const markBase = (a: Draft, b: Draft) => {
+    if (needsRender(a, b)) baseDirty = true;
+  };
+
   /** Live change while a control moves: preview only. */
   function live(next: Draft) {
     draft = next;
@@ -125,6 +139,7 @@
       undoStack = [...undoStack.slice(-79), before];
       redoStack = [];
     }
+    markBase(before, next);
     scheduleCommit(needsRender(before, next) ? 300 : 1500);
   }
 
@@ -166,6 +181,7 @@
     if (!prev) return;
     undoStack = undoStack.slice(0, -1);
     redoStack = [...redoStack, clone(draft)];
+    markBase(draft, prev);
     draft = prev;
     scheduleCommit(needsRender(prev, serverDraft) ? 300 : 1500);
   }
@@ -174,6 +190,7 @@
     if (!next) return;
     redoStack = redoStack.slice(0, -1);
     undoStack = [...undoStack, clone(draft)];
+    markBase(draft, next);
     draft = next;
     scheduleCommit(needsRender(next, serverDraft) ? 300 : 1500);
   }
@@ -218,7 +235,7 @@
     return src ? src.split('.')[0] : null;
   });
   const cooking = $derived(
-    rendering && !!baseNode && !!nodeStatus[baseNode] && !DONE.has(nodeStatus[baseNode])
+    rendering && baseDirty && !!baseNode && !!nodeStatus[baseNode] && !DONE.has(nodeStatus[baseNode])
   );
   /** Share of the job done, from the page's pipeline view (same number the Projects card shows). */
   const jobPct = $derived(Math.round(100 * jobProgress));
@@ -959,16 +976,20 @@
     -webkit-user-select: none;
     -webkit-touch-callout: none;
   }
+  /* The picture stays sharp: it is the last good render, and the edit is
+     already in it wherever the preview can show it. Only a light dim and
+     the chip say a step before it is being re-made. */
   .stage.stale .pic {
-    opacity: 0.45;
-    filter: saturate(0.6) blur(1px);
-    transition: opacity 200ms ease, filter 200ms ease;
+    opacity: 0.82;
+    transition: opacity 200ms ease;
   }
   .cooking {
     position: absolute;
-    inset: 0;
-    display: grid;
-    place-items: center;
+    top: 3.4rem;
+    left: 0;
+    right: 0;
+    display: flex;
+    justify-content: center;
     pointer-events: none;
     z-index: 2;
   }
@@ -976,11 +997,11 @@
     display: inline-flex;
     align-items: center;
     gap: 0.55rem;
-    padding: 0.55rem 1rem;
+    padding: 0.3rem 0.8rem;
     border-radius: 999px;
     background: rgba(8, 12, 24, 0.85);
     border: 1px solid rgba(255, 255, 255, 0.15);
-    font-size: 0.9rem;
+    font-size: 0.8rem;
     font-variant-numeric: tabular-nums;
   }
   .jobbar {
