@@ -121,6 +121,7 @@ from server.job_builder import (
     TooFewFrames,
     build_from_session,
     build_from_sessions,
+    canon_instrument,
 )
 from server.jobs import JobManager
 from server.local_usage import LocalUsage
@@ -2504,10 +2505,16 @@ def _suggestions_for_project(
             "frame_count, failed_count FROM sessions"
         )
     }
+    def same(f: str, a, b) -> bool:
+        # 'DWARFIII' and 'DWARF 3' are one scope (the firmware renamed it).
+        if f == "instrument" and a and b:
+            return canon_instrument(a) == canon_instrument(b)
+        return a == b
+
     pool = {
         sid
         for sid, r in rows.items()
-        if sid not in existing and all(r[f] == compat_reference[f] for f in fields)
+        if sid not in existing and all(same(f, r[f], compat_reference[f]) for f in fields)
     }
     if not pool:
         return empty

@@ -91,6 +91,11 @@
     const want = isDuoBand(filter) ? 'stack_per_night_duo' : 'stack_per_night';
     return !templates || templates.some((t) => t.id === want) ? want : runTemplateId;
   }
+  /** 'DWARFIII' and 'DWARF 3' are one scope: the firmware renamed it. Same rule as the server's
+   *  job_builder.canon_instrument. */
+  function canonInstrument(name: string | null | undefined): string {
+    return (name ?? '').replace(/ /g, '').toUpperCase().replace('III', '3');
+  }
   /** Duo-band (H-alpha + OIII) or similar narrowband filter; anything else is broadband. */
   function isDuoBand(filter: string | null | undefined): boolean {
     return /ha|oiii|duo|dual|nb|narrow|enhance|extreme/i.test(filter ?? '');
@@ -325,7 +330,11 @@
     if (!anchor || s.id === anchor.id) return null;
     const mismatches: string[] = [];
     for (const k of COMPAT_KEYS) {
-      if (s[k] === anchor[k]) continue;
+      const same =
+        k === 'instrument'
+          ? canonInstrument(s[k]) === canonInstrument(anchor[k])
+          : s[k] === anchor[k];
+      if (same) continue;
       // A broadband night and a duo-band night can be merged (the mixed recipe), so they
       // may differ in filter; two of the same kind may not.
       if (k === 'filter' && isDuoBand(s.filter) !== isDuoBand(anchor.filter)) continue;
