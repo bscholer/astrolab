@@ -33,16 +33,25 @@ def to_rgb(planes: list[np.ndarray], template: str) -> np.ndarray:
     return (np.stack(planes, -1) * 255).astype(np.uint8)
 
 
+def block_median(x: np.ndarray, b: int = 16) -> np.ndarray:
+    """Median over b x b blocks: keeps galaxies and nebulae, drops stars."""
+    h, w = (x.shape[0] // b) * b, (x.shape[1] // b) * b
+    return np.median(x[:h, :w].reshape(h // b, b, w // b, b).swapaxes(1, 2).reshape(
+        h // b, w // b, b * b), -1)
+
+
 def best_crop(target: np.ndarray, cover: np.ndarray) -> tuple[int, int]:
-    """The crop with the most signal that the input fully covers."""
-    lum = target.mean(0)
-    h, w = lum.shape
+    """The covered crop with the most extended signal (galaxy or nebula, not stars)."""
+    b = 16
+    ext = block_median(target.mean(0), b)
+    h, w = cover.shape
     best, at = -np.inf, (0, 0)
     for y in range(0, h - CROP, CROP // 4):
         for x in range(0, w - CROP, CROP // 4):
-            if not cover[y:y + CROP, x:x + CROP].all():
+            # Mostly covered: a few scattered pixels (clipped star cores) always miss.
+            if cover[y:y + CROP:4, x:x + CROP:4].mean() < 0.99:
                 continue
-            v = np.percentile(lum[y:y + CROP:4, x:x + CROP:4], 90)
+            v = ext[y // b:(y + CROP) // b, x // b:(x + CROP) // b].mean()
             if v > best:
                 best, at = v, (y, x)
     return at
@@ -84,8 +93,11 @@ def main() -> None:
         for name, img in panels.items():
             planes = []
             for c in range(img.shape[0]):
-                bg = float(np.median(ref[c]))
-                top = float(np.percentile(ref[c], 99.7))
+                # Stretch on the starless reference so the faint structure fills the
+                # range and stars saturate, as a nebula stretch would.
+                smooth = block_median(ref[c], 8)
+                bg = float(np.percentile(smooth, 2))
+                top = float(np.percentile(smooth, 99.5))
                 planes.append(stretch(img[c], bg, top))
             rgb = Image.fromarray(to_rgb(planes, meta["template"]))
             ImageDraw.Draw(rgb).text((8, 8), name, fill=(255, 255, 0))
