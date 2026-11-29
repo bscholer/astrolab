@@ -153,6 +153,23 @@ def test_suggestions_inline_on_project_response(client) -> None:
     assert sugg["suggestions_token"]
 
 
+def test_suggestions_treat_the_renamed_scope_as_the_same_scope(client) -> None:
+    """The firmware renamed DWARFIII to 'DWARF 3'; sessions from before and after stack together."""
+    c, db_path, tmp_path = client
+    with open_db(db_path) as conn:
+        _seed_session(conn, session_id=1, folder=tmp_path / "s1", instrument="DWARFIII")
+        _seed_session(conn, session_id=2, folder=tmp_path / "s2", instrument="DWARF 3")
+        _seed_session(conn, session_id=3, folder=tmp_path / "s3", instrument="SEESTAR S50")
+    r = c.post(
+        "/api/projects/from_sessions",
+        json={"session_ids": [1], "template_id": "calibrate_register_stack"},
+    )
+    assert r.status_code == 200, r.text
+    pid = r.json()["id"]
+    _drain_job(c, r.json()["current_job_id"])
+    assert c.get(f"/api/projects/{pid}/suggestions").json()["session_ids"] == [2]
+
+
 def test_suggestions_endpoint_returns_orphans(client) -> None:
     c, db_path, tmp_path = client
     with open_db(db_path) as conn:
