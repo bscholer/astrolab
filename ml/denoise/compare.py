@@ -56,7 +56,7 @@ def main() -> None:
     net = UNet()
     net.load_state_dict(torch.load(root / "runs" / run / "last.pt", map_location=device))
     net.to(device).eval()
-    out_dir = root / "runs" / run / f"compare_k{k:03d}"
+    out_dir = root / "runs" / run / f"compare_k{k:03d}_gx{gx}"
     out_dir.mkdir(parents=True, exist_ok=True)
     index = []
     for done in sorted((root / "pairs").glob("*/done.json")):
