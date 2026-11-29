@@ -366,6 +366,9 @@ export interface JobSummary {
   // Nodes the job runs (a per-night step counts once per night) and how many nights.
   node_total?: number;
   nights?: number;
+  // Per-night steps: how many nights each runs (a step for one kind of night has fewer
+  // copies than the job has nights).
+  node_copies?: Record<string, number>;
   // Only populated when the job was built from catalog session(s).
   capture?: JobCaptureSummary;
   // Only populated by GET /api/jobs/{id}, not the list endpoint.

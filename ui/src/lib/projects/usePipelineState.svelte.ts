@@ -57,12 +57,18 @@ export function createPipelineState() {
   const DONE_STATUS = new Set<NodeStatus>(['completed', 'cached', 'skipped']);
   let rawStatus: Record<string, NodeStatus> = {};
   let rawProgress: Record<string, { fraction: number; message: string; at?: number }> = {};
-  let shape = $state({ nodeTotal: 0, nights: 1 });
+  let shape = $state<{ nodeTotal: number; nights: number; copies: Record<string, number> }>({
+    nodeTotal: 0,
+    nights: 1,
+    copies: {}
+  });
 
   function foldNights(base: string) {
     const ids = Object.keys(rawStatus).filter((k) => k.startsWith(`${base}@`));
     if (!ids.length) return;
-    const n = Math.max(shape.nights, ids.length);
+    // A step for one kind of night (broadband, duo-band) has fewer copies than the job has
+    // nights; the server says how many.
+    const n = shape.copies[base] ?? Math.max(shape.nights, ids.length);
     const sts = ids.map((i) => rawStatus[i]);
     const done = sts.filter((st) => DONE_STATUS.has(st)).length;
     const running = ids.filter((i) => rawStatus[i] === 'running');
@@ -85,9 +91,17 @@ export function createPipelineState() {
   }
 
   /** What the page knows about the job's size: how many nodes it runs, how many nights. */
-  function setShape(nodeTotal: number | undefined, nights: number | undefined) {
-    const next = { nodeTotal: nodeTotal ?? 0, nights: Math.max(1, nights ?? 1) };
-    if (next.nodeTotal === shape.nodeTotal && next.nights === shape.nights) return;
+  function setShape(
+    nodeTotal: number | undefined,
+    nights: number | undefined,
+    copies: Record<string, number> | undefined = {}
+  ) {
+    const next = { nodeTotal: nodeTotal ?? 0, nights: Math.max(1, nights ?? 1), copies };
+    const same =
+      next.nodeTotal === shape.nodeTotal &&
+      next.nights === shape.nights &&
+      JSON.stringify(copies) === JSON.stringify(shape.copies);
+    if (same) return;
     shape = next;
     const bases = new Set(
       Object.keys(rawStatus).filter((k) => k.includes('@')).map((k) => k.split('@')[0])

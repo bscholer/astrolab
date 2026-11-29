@@ -50,7 +50,11 @@
   );
   // The job's node and night counts size the percentages; they arrive with the job.
   $effect(() => {
-    pipeline.setShape(subscription.activeJob?.node_total, subscription.activeJob?.nights);
+    pipeline.setShape(
+      subscription.activeJob?.node_total,
+      subscription.activeJob?.nights,
+      subscription.activeJob?.node_copies
+    );
   });
   const patchQueue = createPatchQueue(() => project);
 
