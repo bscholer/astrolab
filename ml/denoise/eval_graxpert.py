@@ -57,7 +57,10 @@ def main() -> None:
                 shutil.rmtree(work, ignore_errors=True)
                 (work / "out").mkdir(parents=True)
                 src = work / "in.fit"
-                fits.PrimaryHDU(a.astype(np.float32)).writeto(src)
+                # GraXpert rescales an image with any negative pixel to 0-1. Real masters
+                # sit on a pedestal; lift this one clear of zero and undo it after.
+                lift = max(0.0, -float(np.nanmin(a))) + 1e-5
+                fits.PrimaryHDU((a + lift).astype(np.float32)).writeto(src)
                 ctx = RunContext(tmpdir=work / "tmp", progress=lambda *_: None,
                                  log=logging.getLogger("gx"))
                 (work / "tmp").mkdir()
@@ -68,7 +71,11 @@ def main() -> None:
                     ctx=ctx, out_dir=work / "out",
                 )
                 out = fits.getdata(res["image"].path).astype(np.float32)
-                out = out[0] if out.ndim == 3 else out
+                out = (out[0] if out.ndim == 3 else out) - lift
+                keep = root / "graxpert_out"
+                keep.mkdir(exist_ok=True)
+                np.save(keep / f"{meta['id']}_k{p['k']:03d}_c{c}_s{s:g}.npy",
+                        (out - p["offset"][c]).astype(np.float16))  # as the pairs store it
                 score = score_pair(zin, (out - bg) / sigma, zt, d["cover"], p["k"],
                                    p["n_target"])
                 row = {"session": meta["id"], "object": meta["object"],
