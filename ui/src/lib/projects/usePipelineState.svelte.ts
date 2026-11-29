@@ -149,7 +149,10 @@ export function createPipelineState() {
       }
     }
     if (nightly) ev = { ...ev, node_id: fullId!.split('@')[0] };
-    if (ev.kind && ev.node_id) nodeKind = { ...nodeKind, [ev.node_id]: ev.kind };
+    // A warning's `kind` is the warning's own ('fallback'), not the node's.
+    if (ev.kind && ev.node_id && ev.type !== 'node_warning') {
+      nodeKind = { ...nodeKind, [ev.node_id]: ev.kind };
+    }
     if (ev.hash && ev.node_id) nodeHash = { ...nodeHash, [ev.node_id]: ev.hash };
     if (ev.node_id) {
       const ts = Date.parse(ev.timestamp);

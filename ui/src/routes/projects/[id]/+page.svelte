@@ -34,6 +34,7 @@
   import { createJobSubscription } from '$lib/projects/useJobSubscription.svelte';
   import { createPatchQueue } from '$lib/projects/usePatchQueue.svelte';
   import VersionList from '$lib/projects/VersionList.svelte';
+  import { groupNodes } from '$lib/graph';
   import PipelineRow from '$lib/projects/PipelineRow.svelte';
   import Editor from '$lib/editor/Editor.svelte';
   import MoreData from '$lib/MoreData.svelte';
@@ -217,12 +218,15 @@
     const ov = project.current_overrides as Record<string, Record<string, unknown>>;
     return schema.nodes.filter((n) => isNodeVisible(n.node_id, schemaByNodeId, ov));
   });
-  const prepSplitIndex = $derived.by(() => {
-    const idx = visibleSchemaNodes.findIndex((n) => !n.preview_hidden);
-    return idx === -1 ? visibleSchemaNodes.length : idx;
-  });
-  const prepNodes = $derived(visibleSchemaNodes.slice(0, prepSplitIndex));
-  const mainNodes = $derived(visibleSchemaNodes.slice(prepSplitIndex));
+  // Sections of the pipeline (one, unless the recipe has a chain per kind of night), each with
+  // its own prep strip and grid.
+  const pipelineGroups = $derived(
+    groupNodes(visibleSchemaNodes, subscription.activeJob?.node_copies ?? {}).map((g) => {
+      const idx = g.nodes.findIndex((n) => !n.preview_hidden);
+      const split = idx === -1 ? g.nodes.length : idx;
+      return { ...g, prep: g.nodes.slice(0, split), main: g.nodes.slice(split) };
+    })
+  );
 
   function pickPreviewPort(nodeId: string): string {
     const node = schema?.nodes.find((n) => n.node_id === nodeId);
@@ -1027,20 +1031,25 @@
       <div class="workshop">
         <h2 class="section-h">Pipeline <span class="muted">{schema.nodes.length} steps</span></h2>
       <section class="nodes">
-        {#if prepNodes.length > 0}
-          <ol class="node-prep-strip" aria-label="Prep steps">
-            {#each prepNodes as nschema (nschema.node_id)}
-              {@render pipelineRow(nschema)}
-            {/each}
-          </ol>
-        {/if}
-        {#if mainNodes.length > 0}
-          <ol class="node-list">
-            {#each mainNodes as nschema (nschema.node_id)}
-              {@render pipelineRow(nschema)}
-            {/each}
-          </ol>
-        {/if}
+        {#each pipelineGroups as group (group.key)}
+          {#if group.title}
+            <h3 class="group-h">{group.title}</h3>
+          {/if}
+          {#if group.prep.length > 0}
+            <ol class="node-prep-strip" aria-label="Prep steps">
+              {#each group.prep as nschema (nschema.node_id)}
+                {@render pipelineRow(nschema)}
+              {/each}
+            </ol>
+          {/if}
+          {#if group.main.length > 0}
+            <ol class="node-list">
+              {#each group.main as nschema (nschema.node_id)}
+                {@render pipelineRow(nschema)}
+              {/each}
+            </ol>
+          {/if}
+        {/each}
       </section>
       </div>
     {/if}
@@ -1480,6 +1489,17 @@
     outline: none;
   }
 
+  .group-h {
+    margin: 1.4rem 0 0.5rem;
+    font-size: 0.78rem;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--fg-mute);
+  }
+  .group-h:first-child {
+    margin-top: 0.4rem;
+  }
   .node-list {
     list-style: none;
     padding: 0;

@@ -192,3 +192,12 @@ def test_hoo_rgb_does_not_carry_the_broadband_noise_into_the_sky() -> None:
     a = blend_hoo_rgb(bb, nb, 1.0)[:, sky]
     b = blend_hoo_rgb(noisy_bb, nb, 1.0)[:, sky]
     assert float(np.abs(b - a).mean()) < 1e-4  # 15x the noise in, the sky is the same out
+
+
+def test_the_schema_tells_the_page_which_kind_each_step_is_for() -> None:
+    from server.api import get_template_schema
+
+    kinds = {n["node_id"]: n["session_kind"] for n in get_template_schema("stack_mixed")["nodes"]}
+    assert kinds["convert_bb"] == kinds["stack_bb"] == "broadband"
+    assert kinds["extract_nb"] == kinds["pack_nb"] == "duo"
+    assert kinds["combine_bb"] is None and kinds["blend"] is None
