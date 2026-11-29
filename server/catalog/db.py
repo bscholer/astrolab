@@ -637,6 +637,14 @@ def keep_open(path: Path | None = None) -> None:
         _held[target] = connect(target)
 
 
+def is_locked_error(exc: BaseException) -> bool:
+    """True for the `database is locked` / busy errors retry_on_locked retries."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
 def retry_on_locked(fn):
     """Retry a DB-touching callable on `OperationalError: database is locked`.
 
@@ -665,8 +673,7 @@ def retry_on_locked(fn):
             try:
                 return fn(*args, **kwargs)
             except sqlite3.OperationalError as exc:
-                msg = str(exc).lower()
-                if "locked" not in msg and "busy" not in msg:
+                if not is_locked_error(exc):
                     raise
                 if i == attempts - 1:
                     raise
