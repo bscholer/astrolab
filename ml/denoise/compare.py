@@ -54,7 +54,7 @@ def main() -> None:
     gx = sys.argv[4] if len(sys.argv) > 4 else "0.5"
     device = "cuda" if torch.cuda.is_available() else "cpu"
     net = UNet()
-    net.load_state_dict(torch.load(root / "runs" / run / "best.pt", map_location=device))
+    net.load_state_dict(torch.load(root / "runs" / run / "last.pt", map_location=device))
     net.to(device).eval()
     out_dir = root / "runs" / run / f"compare_k{k:03d}"
     out_dir.mkdir(parents=True, exist_ok=True)
