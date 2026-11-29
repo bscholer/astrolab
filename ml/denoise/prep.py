@@ -52,10 +52,17 @@ ROWS = 32  # rows per strip when stacking; bounds the n x C x ROWS x W working s
 
 
 class NoStackRuntime(SirilRuntime):
-    """Siril runtime that skips `stack` commands, so registered frames stay on disk."""
+    """Siril runtime for narrowband_extract that keeps the registered frames on disk.
+
+    Skips the `stack` commands, and frames every frame on the reference's canvas: with
+    -framing=max the split H-alpha and OIII frames come out at varying sizes with no WCS
+    to place them by. The interpolation, and so the noise, is the same either way.
+    """
 
     def run(self, commands, **kw):
-        return super().run([c for c in commands if not c.startswith("stack ")], **kw)
+        commands = [c.replace("-framing=max", "-framing=current") if c.startswith("seqapplyreg")
+                    else c for c in commands if not c.startswith("stack ")]
+        return super().run(commands, **kw)
 
 
 def ctx_for(tmp: Path) -> RunContext:
@@ -156,20 +163,30 @@ class Frames:
             keys = sorted(set.intersection(*(set(i) for i in idx)))
             chans = [[i[k] for k in keys] for i in idx]
         heads = [fits.getheader(p) for p in chans[0]]
-        ref_pc = [heads[0].get(k) for k in ("PC1_1", "PC1_2", "CDELT1")]
-        ok = [i for i, h in enumerate(heads)
-              if "CRPIX1" in h and all(abs((h.get(k) or 0) - (r or 0)) < 1e-7
-                                       for k, r in zip(("PC1_1", "PC1_2", "CDELT1"), ref_pc,
-                                                       strict=True))]
+        if any("CRPIX1" in h for h in heads):
+            # Plate-solved: one projection, frames placed by CRPIX.
+            ref_pc = [heads[0].get(k) for k in ("PC1_1", "PC1_2", "CDELT1")]
+            ok = [i for i, h in enumerate(heads)
+                  if "CRPIX1" in h and all(abs((h.get(k) or 0) - (r or 0)) < 1e-7
+                                           for k, r in zip(("PC1_1", "PC1_2", "CDELT1"),
+                                                           ref_pc, strict=True))]
+            why = "not on the shared projection"
+        else:
+            # Registered onto the reference frame's canvas: same size, no offsets.
+            shapes = [(h["NAXIS1"], h["NAXIS2"]) for h in heads]
+            common = max(set(shapes), key=shapes.count)
+            ok = [i for i, sh in enumerate(shapes) if sh == common]
+            why = "off the common canvas"
         if len(ok) < len(heads):
-            log.warning("dropping %d of %d frames not on the shared projection",
-                        len(heads) - len(ok), len(heads))
+            log.warning("dropping %d of %d frames %s", len(heads) - len(ok), len(heads), why)
+        if len(ok) < 2 * SIZES[0]:
+            raise RuntimeError(f"only {len(ok)} usable registered frames")
         self.files = [[c[i] for c in chans] for i in ok]
         heads = [heads[i] for i in ok]
-        c1 = max(h["CRPIX1"] for h in heads)
-        c2 = max(h["CRPIX2"] for h in heads)
-        self.dx = [round(c1 - h["CRPIX1"]) for h in heads]
-        self.dy = [round(c2 - h["CRPIX2"]) for h in heads]
+        c1 = max(h.get("CRPIX1", 0) for h in heads)
+        c2 = max(h.get("CRPIX2", 0) for h in heads)
+        self.dx = [round(c1 - h.get("CRPIX1", 0)) for h in heads]
+        self.dy = [round(c2 - h.get("CRPIX2", 0)) for h in heads]
         self.x0 = max(self.dx)
         self.x1 = min(d + h["NAXIS1"] for d, h in zip(self.dx, heads, strict=True))
         self.y0 = max(self.dy)
@@ -237,10 +254,15 @@ def build_pairs(fr: Frames, rng: np.random.Generator, out: Path) -> list[dict]:
         x = x * norm[:, :, 0, None, None] + norm[:, :, 1, None, None]
         # Sigma clip against the session's median, the same mask for every pair. A fixed
         # 64 frames estimate the median and spread well, at a fraction of the cost.
-        xm = np.where(valid[probe], x[probe], np.nan)
-        med = np.nanmedian(xm, 0)
-        sig = 1.4826 * np.nanmedian(np.abs(xm - med), 0)
-        del xm
+        xp, vp = x[probe], valid[probe]
+        if vp.all():  # most strips: no gaps, and np.median is far faster than nanmedian
+            med = np.median(xp, 0)
+            sig = 1.4826 * np.median(np.abs(xp - med), 0)
+        else:
+            xp = np.where(vp, xp, np.nan)
+            med = np.nanmedian(xp, 0)
+            sig = 1.4826 * np.nanmedian(np.abs(xp - med), 0)
+        del xp, vp
         keep = valid & (np.abs(x - med) <= CLIP * np.maximum(sig, 1e-9))
         x[~keep] = 0
         tot_s[:, r0:r1] = x.sum(0)
@@ -316,6 +338,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     manifest = json.loads(Path(sys.argv[1]).read_text())
     root = Path(sys.argv[2])
+    root.mkdir(parents=True, exist_ok=True)
     want = set(sys.argv[3:])
     failed = []
     for s in manifest["sessions"]:
