@@ -56,3 +56,23 @@ def test_effective_params_reject_out_of_range_values() -> None:
 
     with pytest.raises(pydantic.ValidationError):
         qp.effective_params(template, {"stretch": {"target_bg": 5}})
+
+
+def test_a_region_is_rendered_at_full_size_and_where_it_is_drawn(tmp_path: Path) -> None:
+    template = load_template("stack_per_night_duo")
+    path = _base(tmp_path / "base.fit")  # 420 x 300, one star at row 50, column 60
+    # The picture is shown with FITS row 0 at the bottom, so that star is in the lower left.
+    low = qp.render(path, "h2", template, {}, max_edge=200, region=(0.0, 0.7, 0.3, 1.0))
+    high = qp.render(path, "h2", template, {}, max_edge=200, region=(0.0, 0.0, 0.3, 0.3))
+    a = np.asarray(Image.open(io.BytesIO(low)).convert("L"), dtype=float)
+    b = np.asarray(Image.open(io.BytesIO(high)).convert("L"), dtype=float)
+    # 126 x 90 source pixels: nothing to shrink, so the tile is that size.
+    assert abs(a.shape[0] - 90) <= 1 and abs(a.shape[1] - 126) <= 1
+    assert a.max() > 200 and b.max() < a.max() - 50
+
+
+def test_a_region_wider_than_max_edge_is_averaged_down(tmp_path: Path) -> None:
+    template = load_template("stack_per_night_duo")
+    path = _base(tmp_path / "base.fit")
+    jpeg = qp.render(path, "h3", template, {}, max_edge=100, region=(0.0, 0.0, 1.0, 1.0))
+    assert max(Image.open(io.BytesIO(jpeg)).size) <= 100

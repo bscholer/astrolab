@@ -47,7 +47,7 @@ class CombineStacksParams(BaseModel):
         json_schema_extra={"ui_section": "advanced"},
     )
     soft_night_ratio: float = Field(
-        default=1.5,
+        default=2.5,
         ge=0.0,
         description="Leave out a night whose stars are more than this many times as wide "
         "as the sharpest night's. A soft night (poor seeing, focus drift, heavy "
