@@ -366,6 +366,9 @@ export interface JobSummary {
   // Nodes the job runs (a per-night step counts once per night) and how many nights.
   node_total?: number;
   nights?: number;
+  // Per-night steps: how many nights each runs (a step for one kind of night has fewer
+  // copies than the job has nights).
+  node_copies?: Record<string, number>;
   // Only populated when the job was built from catalog session(s).
   capture?: JobCaptureSummary;
   // Only populated by GET /api/jobs/{id}, not the list endpoint.
@@ -734,6 +737,8 @@ export interface TemplateNodeSchema {
   // Optional id of an upstream node whose `enabled` param must be true
   // for this node to render in the pipeline view. Walks transitively.
   ui_depends_on?: string | null;
+  // For a per-night step that only runs for one kind of night: 'broadband' or 'duo'.
+  session_kind?: 'broadband' | 'duo' | null;
   // True when this node's FITS output is already display-ready (post-stretch);
   // the preview does not apply autostretch, so it faithfully represents the output.
   preview_display_ready?: boolean;

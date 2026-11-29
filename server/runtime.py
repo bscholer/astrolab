@@ -166,6 +166,24 @@ def session_kinds(template: Template, job: Job) -> dict[str, str]:
     return kinds
 
 
+def node_copies(template: Template, job: Job) -> dict[str, int]:
+    """For each per-session step, how many nights it runs: eg {'convert_bb': 6, 'convert_nb': 3}.
+
+    A step with a session_kind has copies only for that kind's sessions, so this is not just
+    the job's night count.
+    """
+    try:
+        expanded = expand_per_session(template, job)
+    except RunError:
+        return {}
+    counts: dict[str, int] = {}
+    for n in expanded.nodes:
+        if "@" in n.id:
+            base = n.id.split("@", 1)[0]
+            counts[base] = counts.get(base, 0) + 1
+    return counts
+
+
 def expand_per_session(template: Template, job: Job) -> Template:
     """Copy each per_session node once per session in the job.
 

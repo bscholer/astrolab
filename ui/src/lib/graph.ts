@@ -8,7 +8,7 @@
  * This is intentionally tiny: enough to render a 5-10 node pipeline. If we
  * end up with branchy templates that look cramped, swap in dagre-d3 later.
  */
-import type { NodeSpec, Template } from './api';
+import type { NodeSpec, Template, TemplateNodeSchema } from './api';
 
 // Pretty names for the registered nodes. The Python kind is the stable id
 // (used in the cache hash); this map is only for display. Keep in sync when
@@ -52,6 +52,64 @@ export function nodeDisplayName(kind: string, nodeId?: string): string {
     .split('_')
     .map((s) => s.charAt(0).toUpperCase() + s.slice(1))
     .join(' ');
+}
+
+export interface NodeGroup {
+  key: string;
+  /** Heading, or null for a template with no per-kind chains. */
+  title: string | null;
+  nodes: TemplateNodeSchema[];
+}
+
+const GROUP_TITLES: Record<string, string> = {
+  broadband: 'Broadband nights',
+  duo: 'Duo-band nights',
+  merge: 'Merge and finish'
+};
+
+/**
+ * Pipeline steps in sections. A template with chains for different kinds of night (stack_mixed:
+ * broadband and duo-band) repeats Convert, Calibrate and the rest once per kind; one flat list of
+ * them reads as repeats. Each kind's chain, including the step that joins its nights, gets a
+ * heading, and the steps after the two meet get one more. Other templates stay one section.
+ */
+export function groupNodes(
+  nodes: TemplateNodeSchema[],
+  copies: Record<string, number> = {}
+): NodeGroup[] {
+  if (!nodes.some((n) => n.session_kind)) return [{ key: 'all', title: null, nodes }];
+  const groupOf: Record<string, string> = {};
+  for (const n of nodes) {
+    if (n.session_kind) {
+      groupOf[n.node_id] = n.session_kind;
+      continue;
+    }
+    // A shared step that joins one kind's nights belongs with them; anything fed by both
+    // kinds, or by a step that already is, is after the merge.
+    const sources = Object.values(n.inputs ?? {})
+      .flat()
+      .map((s) => String(s).split('.')[0]);
+    const kinds = new Set(sources.map((s) => groupOf[s]));
+    groupOf[n.node_id] = kinds.size === 1 && !kinds.has('merge') && !kinds.has(undefined as never)
+      ? [...kinds][0]
+      : 'merge';
+  }
+  const groups: NodeGroup[] = [];
+  for (const n of nodes) {
+    const key = groupOf[n.node_id];
+    let g = groups.find((x) => x.key === key);
+    if (!g) {
+      g = { key, title: GROUP_TITLES[key] ?? key, nodes: [] };
+      groups.push(g);
+    }
+    g.nodes.push(n);
+  }
+  // "Broadband nights · 6" once the job says how many.
+  for (const g of groups) {
+    const first = g.nodes.find((n) => n.session_kind && copies[n.node_id]);
+    if (first) g.title = `${g.title} · ${copies[first.node_id]}`;
+  }
+  return groups;
 }
 
 export interface LayoutNode {

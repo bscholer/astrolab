@@ -11,7 +11,7 @@ import nodes.basic  # noqa: F401
 from nodes.basic.broadband_blend import BroadbandBlendParams, blend, blend_ha_rgb, blend_hoo_rgb
 from server.models import Job, Ref
 from server.ports import PortType
-from server.runtime import RunError, expand_per_session
+from server.runtime import RunError, expand_per_session, node_copies
 from server.templates import load_template
 
 MIXED = load_template("stack_mixed")
@@ -43,6 +43,15 @@ def test_each_kind_goes_through_its_own_chain_and_its_own_join(tmp_path: Path) -
     assert ids["combine_bb"].inputs == {"images": ["stack_bb@1.image", "stack_bb@2.image"]}
     assert ids["combine_nb"].inputs == {"images": ["pack_nb@3.image"]}
     assert ids["stack_bb@2"].inputs == {"sequence": "register_bb@2.sequence"}
+
+
+def test_each_step_reports_how_many_nights_it_runs(tmp_path: Path) -> None:
+    """The page shows one row per step and calls it done at this many copies: a broadband
+    step has copies for the broadband nights only, not for every night in the job."""
+    counts = node_copies(MIXED, _job(tmp_path, ["1", "2", "4"], ["3", "5"]))
+    assert counts["convert_bb"] == counts["stack_bb"] == 3
+    assert counts["convert_nb"] == counts["pack_nb"] == 2
+    assert "combine_bb" not in counts and "blend" not in counts
 
 
 def test_a_job_without_one_of_the_kinds_cannot_run(tmp_path: Path) -> None:
@@ -183,3 +192,12 @@ def test_hoo_rgb_does_not_carry_the_broadband_noise_into_the_sky() -> None:
     a = blend_hoo_rgb(bb, nb, 1.0)[:, sky]
     b = blend_hoo_rgb(noisy_bb, nb, 1.0)[:, sky]
     assert float(np.abs(b - a).mean()) < 1e-4  # 15x the noise in, the sky is the same out
+
+
+def test_the_schema_tells_the_page_which_kind_each_step_is_for() -> None:
+    from server.api import get_template_schema
+
+    kinds = {n["node_id"]: n["session_kind"] for n in get_template_schema("stack_mixed")["nodes"]}
+    assert kinds["convert_bb"] == kinds["stack_bb"] == "broadband"
+    assert kinds["extract_nb"] == kinds["pack_nb"] == "duo"
+    assert kinds["combine_bb"] is None and kinds["blend"] is None
