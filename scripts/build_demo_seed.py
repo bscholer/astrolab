@@ -1,0 +1,295 @@
+"""Build the scrubbed seed data for the public demo (astrolab-demo.benscholer.com).
+
+Standard library only, so it can be piped into a running instance without installing
+anything, and it only reads from that instance:
+
+    kubectl -n astrolab exec -i deploy/astrolab -- python - \\
+        --targets "C 20,M 33,NGC 6960" < scripts/build_demo_seed.py > seed.tar
+
+The tar holds `data/` (the catalog, a few target pictures) and `cache/` (the finished
+images the projects point at), ready to copy over the demo's /data and /cache. The report
+goes to stderr. Nothing leaves this process except the tar.
+
+Privacy: this keeps an allow-list, not a block-list. The settings table is rebuilt from
+nothing (the real one has the site, the scope token, the horizon and sky-map scans), FITS
+headers keep only the keys below, and finished images are re-encoded without metadata. The
+report ends with a leak scan that looks for the real site's numbers and a few other
+strings in everything it is about to write, and the build fails if it finds any.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import re
+import sqlite3
+import sys
+import tarfile
+import tempfile
+import time
+
+# The demo's made-up site: a rounded spot in the Bend, OR area, the same as the chart's.
+DEMO_SITE = (44.06, -121.31, 1100.0)
+DEMO_SCOPE_URL = "http://astrolab-demo-fakescope:9902"
+
+HEADER_KEYS = {
+    "BAYERPAT", "CAMERA", "DATE-OBS", "DEC", "DET-TEMP", "EXPTIME", "FILTER", "FOCALLEN",
+    "GAIN", "INSTRUME", "NAXIS1", "NAXIS2", "OBJECT", "ORIGIN", "RA", "TELESCOP",
+    "XBINNING", "XPIXSZ", "YBINNING", "YPIXSZ",
+}  # fmt: skip
+# Settings written into the seed. Everything else is dropped.
+CACHE_MAX_BYTES = 2 * 1024**3
+
+
+def log(msg: str) -> None:
+    print(msg, file=sys.stderr)
+
+
+def q(n: int) -> str:
+    return ",".join("?" * n)
+
+
+def pick(conn: sqlite3.Connection, sql: str, args=()) -> list:
+    return [r[0] for r in conn.execute(sql, args)]
+
+
+def delete_not_in(conn, table: str, col: str, keep: list) -> None:
+    """Delete rows of `table` whose `col` is not among `keep`, however many there are."""
+    conn.execute("create temp table if not exists _keep(v)")
+    conn.execute("delete from _keep")
+    conn.executemany("insert into _keep values (?)", [(k,) for k in keep])
+    conn.execute(f'delete from "{table}" where "{col}" not in (select v from _keep)')
+
+
+def build(src_path: str, targets: list[str], extra_projects: list[str]) -> tuple[str, dict]:
+    src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
+    real_site = {
+        r[0]: r[1]
+        for r in src.execute(
+            "select key,value_json from settings where key in "
+            "('site_latitude','site_longitude','scope_service_token','capture_root')"
+        )
+    }
+    tmp = tempfile.mkdtemp(prefix="demo-seed-")
+    path = os.path.join(tmp, "astrolab.sqlite")
+    dst = sqlite3.connect(path)
+    src.backup(dst)
+    src.close()
+    dst.execute("pragma journal_mode=delete")
+    counts: dict[str, list[int]] = {}
+
+    def before(*tables):
+        for t in tables:
+            counts[t] = [dst.execute(f'select count(*) from "{t}"').fetchone()[0], 0]
+
+    all_tables = pick(dst, "select name from sqlite_master where type='table'")
+    before(*all_tables)
+
+    # Targets by name; projects by name prefix (the Veil is also a "C 34" project).
+    names = targets + extra_projects
+    target_ids = pick(dst, f"select id from targets where name in ({q(len(targets))})", targets)
+    projects = dst.execute("select id,name from projects").fetchall()
+    project_ids = [
+        pid for pid, name in projects if any(name == n or name.startswith(n + " (") for n in names)
+    ]
+    session_ids = pick(
+        dst, f"select id from sessions where target_id in ({q(len(target_ids))})", target_ids
+    )
+    # Projects also list their sessions; keep any session a kept project uses.
+    for (raw,) in dst.execute(
+        f"select source_session_ids from projects where id in ({q(len(project_ids))})",
+        project_ids,
+    ):
+        for s in json.loads(raw or "[]"):
+            with contextlib.suppress(ValueError):
+                session_ids.append(int(s))
+    session_ids = sorted(set(session_ids))
+    session_targets = pick(
+        dst, f"select target_id from sessions where id in ({q(len(session_ids))})", session_ids
+    )
+    all_target_ids = sorted({t for t in [*target_ids, *session_targets] if t is not None})
+
+    delete_not_in(dst, "targets", "id", all_target_ids)
+    delete_not_in(dst, "sessions", "id", session_ids)
+    for t in ("session_frames", "session_verdicts", "calibration_matches"):
+        delete_not_in(dst, t, "session_id", session_ids)
+    frame_ids = pick(dst, "select frame_id from session_frames")
+    delete_not_in(dst, "frames", "id", frame_ids)
+    delete_not_in(dst, "projects", "id", project_ids)
+    delete_not_in(dst, "project_history", "project_id", project_ids)
+    job_ids = pick(dst, "select job_id from project_history where job_id is not null")
+    delete_not_in(dst, "jobs", "id", job_ids)
+    delete_not_in(dst, "job_events", "job_id", job_ids)
+    delete_not_in(dst, "target_masters", "project_id", project_ids)
+    delete_not_in(dst, "target_images", "project_id", project_ids)
+    master_ids = {
+        m for m in pick(dst, "select master_id from calibration_matches") if m is not None
+    }
+    delete_not_in(dst, "masters", "id", sorted(master_ids))
+
+    # FITS headers: keep only the allow-listed keys.
+    rows = dst.execute("select id,fits_headers from frames").fetchall()
+    for fid, raw in rows:
+        if not raw:
+            continue
+        try:
+            kept = {k: v for k, v in json.loads(raw).items() if k in HEADER_KEYS}
+        except ValueError:
+            kept = {}
+        dst.execute("update frames set fits_headers=? where id=?", (json.dumps(kept), fid))
+
+    # Settings: rebuilt from nothing.
+    dst.execute("delete from settings")
+    now = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+    for k, v in {
+        "site_latitude": DEMO_SITE[0],
+        "site_longitude": DEMO_SITE[1],
+        "site_elevation_m": DEMO_SITE[2],
+        "scope_service_url": DEMO_SCOPE_URL,
+        "cache_root": "/cache",
+        "cache_max_bytes": CACHE_MAX_BYTES,
+    }.items():
+        dst.execute("insert into settings values (?,?,?)", (k, json.dumps(v), now))
+
+    dst.commit()
+    for t in all_tables:
+        if t in counts:
+            counts[t][1] = dst.execute(f'select count(*) from "{t}"').fetchone()[0]
+    dst.execute("vacuum")
+    dst.close()
+    return path, {"counts": counts, "real_site": real_site, "projects": len(project_ids)}
+
+
+def final_images(db_path: str) -> dict[str, str]:
+    """Each kept job's finished picture that still exists: {cache path: job id}."""
+    conn = sqlite3.connect(db_path)
+    found: dict[str, str] = {}
+    for jid, out in conn.execute("select id,outputs_json from jobs"):
+        try:
+            p = json.loads(out or "{}").get("image", {}).get("path")
+        except ValueError:
+            continue
+        if p and p.startswith("/cache/") and os.path.isfile(p):
+            found[p] = jid
+    conn.close()
+    return found
+
+
+def reencode(path: str) -> bytes:
+    """The PNG without its metadata chunks. Falls back to the raw bytes if Pillow is missing."""
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+    except ImportError:
+        with open(path, "rb") as f:
+            return f.read()
+    img = Image.open(path)
+    img.load()
+    out = io.BytesIO()
+    img.save(out, format="PNG", optimize=False)
+    return out.getvalue()
+
+
+def needles(real: dict) -> list[str]:
+    """Strings that must not appear anywhere in the output. Never printed."""
+    found = ["SITELAT", "SITELONG", "OBSERVER", "192.168.", "bscholer", "benscholer", "@gmail"]
+    for key in ("site_latitude", "site_longitude"):
+        try:
+            v = float(json.loads(real[key]))
+        except (KeyError, ValueError, TypeError):
+            continue
+        s = f"{abs(v):.4f}"
+        found += [s, s[:-1], f"{abs(v):.3f}"]  # the full value and its roundings
+    token = real.get("scope_service_token")
+    if token:
+        try:
+            t = json.loads(token)
+            if isinstance(t, str) and len(t) >= 8:
+                found.append(t)
+        except ValueError:
+            pass
+    return [n for n in found if n]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--targets", required=True, help="comma-separated target names")
+    ap.add_argument("--also-projects", default="", help="more project names to keep")
+    ap.add_argument("--db", default="/data/astrolab.sqlite")
+    ap.add_argument("--target-images", default="/data/target_images")
+    ap.add_argument("--max-image-mb", type=int, default=60)
+    args = ap.parse_args()
+    targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+    extra = [t.strip() for t in args.also_projects.split(",") if t.strip()]
+
+    db_path, info = build(args.db, targets, extra)
+    images = final_images(db_path)
+    log("== rows kept (before -> after)")
+    for t, (b, a) in sorted(info["counts"].items()):
+        log(f"   {t:22} {b:>8} -> {a}")
+    log(f"== projects kept: {info['projects']}; finished images found: {len(images)}")
+
+    ns = needles(info["real_site"])
+    leaks: dict[str, int] = {}
+
+    # A rounded coordinate such as 44.015 also turns up in timestamps ("...T16:23:44.015616"),
+    # so a match right after "hh:mm:" is the seconds field, not a place.
+    patterns = [re.compile(rb"(?<!\d\d:\d\d:)" + re.escape(n.encode())) for n in ns]
+
+    def scan(label: str, blob: bytes) -> None:
+        for i, pat in enumerate(patterns):
+            c = len(pat.findall(blob))
+            if c:
+                leaks[f"{label} <- needle #{i}"] = c
+
+    with open(db_path, "rb") as f:
+        db_bytes = f.read()
+    scan("astrolab.sqlite", db_bytes)
+
+    buf = tarfile.open(fileobj=sys.stdout.buffer, mode="w|")  # noqa: SIM115 (closed below)
+
+    def add(name: str, data: bytes) -> None:
+        ti = tarfile.TarInfo(name)
+        ti.size = len(data)
+        ti.mtime = int(time.time())
+        buf.addfile(ti, io.BytesIO(data))
+
+    total = 0
+    pending: list[tuple[str, bytes]] = [("data/astrolab.sqlite", db_bytes)]
+    for path, jid in sorted(images.items()):
+        if os.path.getsize(path) > args.max_image_mb * 1024**2:
+            log(f"   skipped (over {args.max_image_mb} MB): {path[:20]}... job {jid[:8]}")
+            continue
+        data = reencode(path)
+        scan(path, data)
+        pending.append((path.lstrip("/"), data))
+        total += len(data)
+        log(f"   image {len(data) / 1048576:6.1f} MB  {path[:20]}...")
+    ti_dir = args.target_images
+    if os.path.isdir(ti_dir):
+        for fn in sorted(os.listdir(ti_dir)):
+            p = os.path.join(ti_dir, fn)
+            if os.path.isfile(p):
+                with open(p, "rb") as f:
+                    data = f.read()
+                scan(p, data)
+                pending.append((f"data/target_images/{fn}", data))
+    tar_mb = sum(len(d) for _, d in pending) / 1048576
+    log(f"== images: {total / 1048576:.0f} MB; tar total ~{tar_mb:.0f} MB")
+
+    if leaks:
+        log("== LEAK SCAN FAILED (needles are not printed):")
+        for k, c in leaks.items():
+            log(f"   {k}: {c} match(es)")
+        return 2
+    log(f"== leak scan: {len(ns)} needles, 0 matches in {len(pending)} files")
+    for name, data in pending:
+        add(name, data)
+    buf.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
