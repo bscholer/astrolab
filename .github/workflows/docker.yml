@@ -65,7 +65,7 @@ jobs:
       - name: Compute tags (cpu)
         if: matrix.variant == 'cpu'
         id: meta-cpu
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
           flavor: latest=false
@@ -84,7 +84,7 @@ jobs:
       - name: Compute tags (cuda)
         if: matrix.variant == 'cuda'
         id: meta-cuda
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
           flavor: latest=false
