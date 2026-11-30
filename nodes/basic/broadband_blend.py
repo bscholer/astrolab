@@ -13,9 +13,11 @@ one of two blends, both on the linear data, before the usual finishing steps:
 
 ha_rgb    Broadband with the emission lines added on top. The stars are taken out of the
           narrowband stack first (a grey opening, the same quick split the editor preview
-          uses) so only the nebula is added: H-alpha to red, OIII to green and blue, each
-          scaled so the added nebula is as bright as the same nebula already is in that
-          band, times a strength. Stars and galaxy keep their natural color.
+          uses), the sky gradient is taken off and only what stands clear of the noise is
+          kept, so only the nebula is added: H-alpha to red, OIII to green and blue, both
+          scaled so the H-alpha is as bright as the same nebula already is in the broadband
+          red, times a strength. A nebula with no OIII adds none. Stars and galaxy keep their
+          natural color.
 
 hoo_rgb   The nebula colored as HOO from the narrowband stack (channel_map's maths), the stars
           from the broadband stack. Both are split into starless and stars first; the
@@ -31,13 +33,14 @@ import shutil
 from pathlib import Path
 from typing import Literal
 
+import cv2
 import numpy as np
 from astropy.io import fits
 from pydantic import BaseModel, Field
 
 from nodes._seq_runner import image_ref, quote
 from nodes.base import Node
-from nodes.basic.channel_map import _spread, hoo
+from nodes.basic.channel_map import hoo
 from nodes.basic.narrowband_pack import MAX_SHIFT_PX, measure_shift, shift
 from server import finish_math as fm
 from server.models import Ref, RunContext
@@ -91,28 +94,108 @@ def _luma(x: np.ndarray) -> np.ndarray:
     return x.mean(axis=0)
 
 
-def _nebula_add(src: np.ndarray, like: list[np.ndarray], size: float) -> np.ndarray:
-    """The starless nebula of `src`, sky removed, scaled to be as bright as `like`'s nebula."""
-    src_sl, _ = fm.split_stars(src, size)
-    sky, spread = _spread(src_sl)
-    like_spread = float(
-        np.mean([_spread(fm.split_stars(c, size)[0])[1] for c in like])
-    )
-    if spread <= 0 or like_spread <= 0:
-        return np.zeros_like(src)
-    return (np.clip(src_sl - sky, 0.0, None) * (like_spread / spread)).astype(np.float32)
+def _background(c: np.ndarray, valid: np.ndarray, cell: int = 96) -> np.ndarray:
+    """The slow gradient under a starless channel: a low percentile per cell, smoothed."""
+    h, w = c.shape
+    gh, gw = max(2, h // cell), max(2, w // cell)
+    grid = np.zeros((gh, gw), np.float32)
+    good = np.zeros((gh, gw), bool)
+    for i in range(gh):
+        for j in range(gw):
+            blk = c[i * h // gh:(i + 1) * h // gh, j * w // gw:(j + 1) * w // gw]
+            ok = valid[i * h // gh:(i + 1) * h // gh, j * w // gw:(j + 1) * w // gw]
+            if ok.sum() > 50:
+                grid[i, j] = np.percentile(blk[ok], 30)
+                good[i, j] = True
+    if not good.any():
+        return np.zeros_like(c)
+    # A cell with too little coverage takes its nearest good cell's value, not an average
+    # of the whole frame: a gradient makes those very different near the rim.
+    while not good.all():
+        nxt, got = grid.copy(), good.copy()
+        for i in range(gh):
+            for j in range(gw):
+                if good[i, j]:
+                    continue
+                near = [grid[a, b] for a in range(max(0, i - 1), min(gh, i + 2))
+                        for b in range(max(0, j - 1), min(gw, j + 2)) if good[a, b]]
+                if near:
+                    nxt[i, j], got[i, j] = float(np.mean(near)), True
+        grid, good = nxt, got
+    grid = cv2.GaussianBlur(grid, (0, 0), 1.0, borderType=cv2.BORDER_REPLICATE)
+    return cv2.resize(grid, (w, h), interpolation=cv2.INTER_CUBIC)
+
+
+def _nebula(src: np.ndarray, cover: np.ndarray, size: float) -> np.ndarray:
+    """The starless nebula of one channel: gradient out, and only where it is signal.
+
+    Taking the sky off and clipping at zero keeps the positive half of the noise, which is
+    a pedestal over the whole frame (and holes where stars were); a pixel is kept only to
+    the degree its neighborhood stands clear of the noise.
+    """
+    sl, _ = fm.split_stars(src, size)
+    valid, feather = _interior(cover)
+    if not valid.any():
+        return np.zeros_like(src, dtype=np.float32)
+    res = sl - _background(sl, valid)
+    smooth = cv2.GaussianBlur(res, (0, 0), 2.0)
+    sig = 1.4826 * float(np.median(np.abs(smooth[valid] - np.median(smooth[valid]))))
+    if sig <= 0:
+        return np.zeros_like(src, dtype=np.float32)
+    t = np.clip((smooth / sig - 1.5) / 2.0, 0.0, 1.0)
+    gate = t * t * (3.0 - 2.0 * t)
+    return (np.clip(res, 0.0, None) * gate * feather).astype(np.float32)
+
+
+EDGE_PX = 150
+FADE_PX = 250
+"""Within EDGE_PX of where a stack's coverage ends the nebula is dropped, and it fades in over
+the next FADE_PX: the rim of a stack of rotated nights is thin, its level falls off steeply
+and more noise rides on it."""
+
+
+def _interior(cover: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(pixels well inside the coverage mask, a 0..1 weight rising from the rim)."""
+    # The picture's own border counts as an edge: the stack's falloff goes on past it.
+    covered = np.pad(cover.astype(np.uint8), 1)
+    dist = cv2.distanceTransform(covered, cv2.DIST_L2, 3)[1:-1, 1:-1]
+    k = min(1.0, min(cover.shape) / 2000.0)  # the margins are sized for a DWARF frame
+    edge, fade = EDGE_PX * k, FADE_PX * k
+    return dist > edge, np.clip((dist - edge) / fade, 0.0, 1.0).astype(np.float32)
+
+
+def _level(c: np.ndarray, cover: np.ndarray, size: float) -> float:
+    """How bright the nebula is in a channel: its 99.5th percentile above the gradient."""
+    sl, _ = fm.split_stars(c, size)
+    valid, _ = _interior(cover)
+    if not valid.any():
+        return 0.0
+    res = (sl - _background(sl, valid))[valid]
+    return float(np.percentile(res, 99.5))
 
 
 def blend_ha_rgb(
     bb: np.ndarray, nb: np.ndarray, ha_strength: float, oiii_strength: float, size: float = 1.0
 ) -> np.ndarray:
-    """Broadband (3,H,W) with the narrowband (3,H,W: Ha, OIII, OIII) nebula added to it."""
+    """Broadband (3,H,W) with the narrowband (3,H,W: Ha, OIII, OIII) nebula added to it.
+
+    Ha is scaled to be as bright as the nebula is in the broadband red. OIII takes the same
+    scale, so it is as strong against Ha as the narrowband stack says: a nebula with no OIII
+    adds none, instead of its noise being turned up to match.
+    """
     out = bb.astype(np.float32).copy()
-    ha_add = _nebula_add(nb[0], [bb[0]], size)
-    oiii_add = _nebula_add(0.5 * (nb[1] + nb[2]), [bb[1], bb[2]], size)
-    out[0] += ha_strength * ha_add
-    out[1] += oiii_strength * oiii_add
-    out[2] += oiii_strength * oiii_add
+    # Nights cover somewhat different sky, so near the stack's rim H-alpha or OIII can be
+    # missing; the nebula is taken only where both are there, and the broadband's own
+    # coverage bounds the level it is compared with.
+    cover = (nb != 0).all(axis=0)
+    both = cover & (bb != 0).any(axis=0)
+    ha_add = _nebula(nb[0], cover, size)
+    oiii_add = _nebula(0.5 * (nb[1] + nb[2]), cover, size)
+    mine, like = _level(nb[0], both, size), _level(bb[0], both, size)
+    k = like / mine if mine > 0 and like > 0 else 0.0
+    out[0] += ha_strength * k * ha_add
+    out[1] += oiii_strength * k * oiii_add
+    out[2] += oiii_strength * k * oiii_add
     out = np.where((bb != 0).any(axis=0, keepdims=True), out, 0.0)
     peak = float(out.max())
     # The added nebula can push a bright core past 1, which later steps clip; scale it back.
@@ -173,7 +256,7 @@ def _read(path: Path) -> tuple[np.ndarray, fits.Header]:
 @register("broadband_blend")
 class BroadbandBlendNode(Node[BroadbandBlendParams]):
     id = "broadband_blend"
-    version = 1
+    version = 2
     tier = "keep"
     uses_siril = True
 
