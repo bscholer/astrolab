@@ -201,3 +201,26 @@ def test_the_schema_tells_the_page_which_kind_each_step_is_for() -> None:
     assert kinds["convert_bb"] == kinds["stack_bb"] == "broadband"
     assert kinds["extract_nb"] == kinds["pack_nb"] == "duo"
     assert kinds["combine_bb"] is None and kinds["blend"] is None
+
+
+def test_ha_rgb_adds_no_pedestal_or_tint_where_the_narrowband_has_no_nebula() -> None:
+    from nodes.basic import broadband_blend as bbl
+
+    rng = np.random.default_rng(5)
+    h, w = 320, 480
+    yy, xx = np.mgrid[0:h, 0:w]
+    bb = (0.02 + 0.002 * rng.standard_normal((3, h, w))).astype(np.float32)
+    nb = (0.02 + 0.0015 * rng.standard_normal((3, h, w))).astype(np.float32)
+    # A gradient across the narrowband frame, a nebula in H-alpha only, and a star in both.
+    nb += (0.01 * xx / w).astype(np.float32)
+    blob = 0.03 * np.exp(-(((yy - 150) ** 2 + (xx - 240) ** 2) / (2 * 25.0**2)))
+    nb[0] += blob.astype(np.float32)
+    bb[0] += (0.5 * blob).astype(np.float32)
+    nb[:, 60, 60] += 0.5
+    out = bbl.blend_ha_rgb(bb, nb, 1.0, 1.0)
+    added = out - bb
+    far = (np.abs(yy - 150) > 80) | (np.abs(xx - 240) > 100)
+    assert abs(float(added[0][far].mean())) < 0.0005
+    assert abs(float(added[1][far].mean())) < 0.0005 and abs(float(added[2][far].mean())) < 0.0005
+    assert float(added[0][145:155, 235:245].mean()) > 0.005  # the nebula comes through
+    assert abs(float(added[1][145:155, 235:245].mean())) < 0.002  # and brings no OIII with it

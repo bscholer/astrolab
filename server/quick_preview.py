@@ -66,6 +66,8 @@ class Base:
     """Every f-th pixel of the full image: noise intact, for statistics."""
     header: fits.Header
     factor: int
+    sample_factor: int = 0
+    """Stride of `sample` (the scale its pixels are at); `factor` when 0."""
 
 
 def finishing_split(template) -> tuple[int, str, str] | None:
@@ -103,7 +105,9 @@ def effective_params(template, overrides: dict[str, dict[str, Any]]) -> dict[str
 _lock = threading.Lock()
 _bases: OrderedDict[tuple[str, int], Base] = OrderedDict()
 _stages: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
+_fulls: OrderedDict[str, np.ndarray] = OrderedDict()
 BASES_KEPT = 3
+FULLS_KEPT = 1
 STAGES_KEPT = 6
 
 
@@ -142,6 +146,43 @@ def load_base(path: Path, node_hash: str, max_edge: int) -> Base:
     base = Base(small.astype(np.float32), sample, header, f)
     _remember(_bases, key, base, BASES_KEPT)
     return base
+
+
+def _load_full(path: Path, node_hash: str) -> np.ndarray:
+    hit = _recall(_fulls, node_hash)
+    if hit is not None:
+        return hit
+    with fits.open(path, memmap=False) as hdul:
+        data = np.nan_to_num(np.asarray(hdul[0].data, dtype=np.float32))
+    if data.ndim == 2:
+        data = data[None]
+    _remember(_fulls, node_hash, data, FULLS_KEPT)
+    return data
+
+
+Region = tuple[float, float, float, float]
+"""(x0, y0, x1, y1) as fractions of the picture as displayed, 0..1, y down."""
+
+
+def load_region(path: Path, node_hash: str, region: Region, max_edge: int) -> Base:
+    """The part of the image inside `region`, at full size unless that is wider
+    than `max_edge` (then block-averaged just enough). Statistics still come
+    from the whole image, so a tile is colored and stretched like the rest."""
+    whole = load_base(path, node_hash, DEFAULT_EDGE)
+    full = _load_full(path, node_hash)
+    h, w = full.shape[1:]
+    x0f, y0f, x1f, y1f = (min(max(v, 0.0), 1.0) for v in region)
+    if str(whole.header.get("ROWORDER", "")).strip().upper() != "TOP-DOWN":
+        # The picture is shown with FITS row 0 at the bottom.
+        y0f, y1f = 1.0 - y1f, 1.0 - y0f
+    x0, x1 = int(x0f * w), max(int(math.ceil(x1f * w)), int(x0f * w) + 8)
+    y0, y1 = int(y0f * h), max(int(math.ceil(y1f * h)), int(y0f * h) + 8)
+    crop = full[:, y0:y1, x0:x1]
+    ch, cw = crop.shape[1:]
+    f = max(1, math.ceil(max(ch, cw) / max_edge))
+    hh, ww = (ch // f) * f, (cw // f) * f
+    small = crop[:, :hh, :ww].reshape(crop.shape[0], hh // f, f, ww // f, f).mean(axis=(2, 4))
+    return Base(small.astype(np.float32), whole.sample, whole.header, f, whole.factor)
 
 
 # ---- the chain ---------------------------------------------------------------
@@ -236,8 +277,8 @@ def run_chain(base: Base, base_hash: str, template, params: dict[str, Any]) -> n
             stretched = stretched or kind == "stretch"
             continue
         if kind == "channel_map":
-            f = base.factor
-            small, sample = _channel_map(small, p, f), _channel_map(sample, p, f)
+            small = _channel_map(small, p, base.factor)
+            sample = _channel_map(sample, p, base.sample_factor or base.factor)
         elif kind == "color_balance":
             small, sample = _color_balance(small, p), _color_balance(sample, p)
         elif kind == "auto_bp_shift":
@@ -276,7 +317,11 @@ def to_jpeg(img: np.ndarray, header: fits.Header, quality: int = 86) -> bytes:
 
 
 def render(base_path: Path, base_hash: str, template, overrides: dict[str, dict[str, Any]],
-           max_edge: int = DEFAULT_EDGE) -> bytes:
-    base = load_base(base_path, base_hash, max_edge)
+           max_edge: int = DEFAULT_EDGE, region: Region | None = None) -> bytes:
     params = effective_params(template, overrides)
-    return to_jpeg(run_chain(base, base_hash, template, params), base.header)
+    if region is None:
+        base = load_base(base_path, base_hash, max_edge)
+        return to_jpeg(run_chain(base, base_hash, template, params), base.header)
+    base = load_region(base_path, base_hash, region, max_edge)
+    stage_key = f"{base_hash}:{tuple(round(v, 4) for v in region)}"
+    return to_jpeg(run_chain(base, stage_key, template, params), base.header)

@@ -2824,7 +2824,10 @@ class QuickPreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     overrides: dict[str, dict[str, Any]] = Field(default_factory=dict)
     """The project's full overrides as the editor has them now (not a diff)."""
-    max_edge: int = Field(default=quick_preview.DEFAULT_EDGE, ge=96, le=2048)
+    max_edge: int = Field(default=quick_preview.DEFAULT_EDGE, ge=96, le=4096)
+    region: tuple[float, float, float, float] | None = None
+    """Render only this part of the picture, (x0, y0, x1, y1) as fractions of its width and
+    height with y down, at full size unless it is wider than max_edge. For zoomed-in views."""
 
 
 def _preview_base(project) -> tuple[Path, str]:
@@ -2865,7 +2868,9 @@ def quick_preview_image(project_id: str, req: QuickPreviewRequest) -> Response:
         raise HTTPException(status_code=404, detail=f"project {project_id} not found")
     try:
         path, node_hash = _preview_base(project)
-        jpeg = quick_preview.render(path, node_hash, project.template, req.overrides, req.max_edge)
+        jpeg = quick_preview.render(
+            path, node_hash, project.template, req.overrides, req.max_edge, req.region
+        )
     except quick_preview.NoBase as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValidationError as exc:

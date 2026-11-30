@@ -23,7 +23,7 @@
   } from './controls';
   import { PALETTES, STYLES, type Look } from './looks';
   import {
-    FIT, MAX_ZOOM, actualSize, clampView, viewStyle, zoomAt, type Size, type ZoomView,
+    FIT, MAX_ZOOM, actualSize, clampView, fitSize, viewStyle, zoomAt, type Size, type ZoomView,
   } from './zoom';
 
   type View = 'edit' | 'pipeline' | 'details';
@@ -307,6 +307,77 @@
     untrack(fetchBefore);
   });
 
+  // ---- full-size tile ----------------------------------------------------------
+  // The preview is a small copy of the picture. Zoomed in on an edit that is not
+  // rendered yet, the part of the picture in view is also rendered at full size and
+  // laid over it, so the detail is there while the real render catches up.
+  type Tile = { url: string; x0: number; y0: number; x1: number; y1: number };
+  let tile = $state<Tile | null>(null);
+  let tileBusy = false;
+  let tileQueued = false;
+  let tileTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** The part of the picture in view, padded, as fractions of it (y down). */
+  function visibleRegion(): [number, number, number, number] | null {
+    if (!art) return null;
+    const st = stageSize();
+    const fit = fitSize(st, art);
+    const q = (n: number) => Math.round(n * 64) / 64;
+    const x0 = (-st.w / 2 - view.x) / view.s, x1 = (st.w / 2 - view.x) / view.s;
+    const y0 = (-st.h / 2 - view.y) / view.s, y1 = (st.h / 2 - view.y) / view.s;
+    const px = (x1 - x0) * 0.2, py = (y1 - y0) * 0.2;
+    const f = (v: number, size: number) => Math.min(1, Math.max(0, (v + size / 2) / size));
+    return [
+      Math.floor(f(x0 - px, fit.w) * 64) / 64, Math.floor(f(y0 - py, fit.h) * 64) / 64,
+      Math.ceil(f(x1 + px, fit.w) * 64) / 64, Math.ceil(f(y1 + py, fit.h) * 64) / 64
+    ].map(q) as [number, number, number, number];
+  }
+
+  function dropTile() {
+    if (tileTimer) clearTimeout(tileTimer);
+    tileTimer = null;
+    if (tile) URL.revokeObjectURL(tile.url);
+    tile = null;
+  }
+
+  async function fetchTile() {
+    if (tileBusy) {
+      tileQueued = true;
+      return;
+    }
+    const region = visibleRegion();
+    if (!region || !tileWanted) return;
+    tileBusy = true;
+    const want = norm(draft);
+    try {
+      const blob = await api.quickPreview(project.id, JSON.parse(want), 3072, undefined, region);
+      if (!tileWanted) return;
+      const url = URL.createObjectURL(blob);
+      if (tile) URL.revokeObjectURL(tile.url);
+      tile = { url, x0: region[0], y0: region[1], x1: region[2], y1: region[3] };
+    } catch (e) {
+      if (!(e instanceof DOMException) && !(e instanceof ApiError)) console.warn('tile failed', e);
+    } finally {
+      tileBusy = false;
+      if (tileQueued || norm(draft) !== want) {
+        tileQueued = false;
+        if (tileWanted) fetchTile();
+      }
+    }
+  }
+
+  $effect(() => {
+    void norm(draft);
+    void baseKey;
+    void view.s; void view.x; void view.y;
+    if (!tileWanted) {
+      untrack(dropTile);
+      return;
+    }
+    if (tileTimer) clearTimeout(tileTimer);
+    tileTimer = setTimeout(() => untrack(fetchTile), 140);
+  });
+
   // ---- looks thumbnails ------------------------------------------------------
   let thumbs = $state<Record<string, string>>({});
   let thumbsFor = '';
@@ -519,7 +590,6 @@
     return () => el.removeEventListener('wheel', onWheel);
   });
 
-  const shown = $derived(previewOk && previewUrl ? previewUrl : resultSrc);
   const before = $derived(
     versionUrl ?? (previewOk && beforeUrl ? beforeUrl : resultSrc)
   );
@@ -553,6 +623,11 @@
   // ---- controls --------------------------------------------------------------
   const tabControls = $derived(CONTROLS.filter((c) => c.tab === tab && c.show(ctx)));
   const pendingRender = $derived(needsRender(draft, serverDraft) || (rendering && needsRender(startDraft, draft)));
+  // Nothing edited and nothing rendering: the finished render is the picture, at its full
+  // size. (The instant preview is at most 2048 px wide, a soft copy once zoomed in.)
+  const settled = $derived(!dirty && !committing && !rendering && !pendingRender && !!resultSrc);
+  const tileWanted = $derived(!settled && previewOk && view.s > 1.3 && tab !== 'crop' && !!art);
+  const shown = $derived(settled ? resultSrc : previewOk && previewUrl ? previewUrl : resultSrc);
 
   function controlInput(def: ControlDef, v: number | boolean) {
     begin();
@@ -709,6 +784,13 @@
       {#if !holding}
         <div class="layer" style={compare === 'split' ? `clip-path: inset(0 0 0 ${splitPos}%)` : ''}>
           <img class="pic" class:zoomed src={shown} alt="Your edit" draggable="false" style={picStyle} onload={onPicLoad} />
+          {#if tile && tileWanted}
+            {@const fit = fitSize(stageSize(), art)}
+            <div class="tilebox" style={picStyle}>
+              <img class="tile" src={tile.url} alt="" draggable="false"
+                style="left: calc(50% - {fit.w / 2}px + {tile.x0 * fit.w}px); top: calc(50% - {fit.h / 2}px + {tile.y0 * fit.h}px); width: {(tile.x1 - tile.x0) * fit.w}px; height: {(tile.y1 - tile.y0) * fit.h}px;" />
+            </div>
+          {/if}
         </div>
       {/if}
       {#if compare === 'split' && !holding}
@@ -1061,6 +1143,16 @@
     object-fit: contain;
     pointer-events: none;
     transform-origin: 50% 50%;
+  }
+  .tilebox {
+    position: absolute;
+    inset: 0;
+    transform-origin: 50% 50%;
+    pointer-events: none;
+  }
+  .tile {
+    position: absolute;
+    pointer-events: none;
   }
   .stage:has(.pic.zoomed) {
     cursor: grab;

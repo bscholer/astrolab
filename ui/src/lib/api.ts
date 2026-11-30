@@ -1269,12 +1269,13 @@ export const api = {
     id: string,
     overrides: Record<string, Record<string, unknown>>,
     maxEdge: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    region?: [number, number, number, number]
   ): Promise<Blob> => {
     const r = await fetch(`/api/projects/${id}/quick-preview`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ overrides, max_edge: maxEdge }),
+      body: JSON.stringify({ overrides, max_edge: maxEdge, ...(region ? { region } : {}) }),
       signal
     });
     if (!r.ok) throw new ApiError(r.status, await _readErrorDetail(r));

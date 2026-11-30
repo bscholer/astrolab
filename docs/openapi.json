@@ -1173,7 +1173,7 @@
         "properties": {
           "max_edge": {
             "default": 1280,
-            "maximum": 2048.0,
+            "maximum": 4096.0,
             "minimum": 96.0,
             "title": "Max Edge",
             "type": "integer"
@@ -1185,6 +1185,33 @@
             },
             "title": "Overrides",
             "type": "object"
+          },
+          "region": {
+            "anyOf": [
+              {
+                "maxItems": 4,
+                "minItems": 4,
+                "prefixItems": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ],
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Region"
           }
         },
         "title": "QuickPreviewRequest",
