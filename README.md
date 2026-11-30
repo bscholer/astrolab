@@ -12,6 +12,8 @@ astrolab is a self-hosted web app I use to run a DWARF 3 that sits outside on a 
 
 The scope connection goes through a small relay service ([dwarf-relay](https://github.com/bscholer/dwarf-relay)), so the DWARF 3 is the only scope it can control right now. Processing works on FITS files from other capture programs too (see [Other scopes](#other-scopes)).
 
+There's a [read-only demo](https://astrolab-demo.benscholer.com) with a few of my own targets in it (North America Nebula, the Veil, Triangulum). It runs against a simulated scope and a made-up location, so you can click around but nothing you do changes anything.
+
 <p>
   <img src="docs/screenshots/projects.png" alt="Projects page: last night's totals and what each target's master gained, above a grid of project pictures" width="560" />
   <img src="docs/screenshots/projects-phone.png" alt="Projects on a phone" width="162" />
