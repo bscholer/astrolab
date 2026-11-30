@@ -277,6 +277,20 @@ When you change a template that's already in use:
   "X and Y" in the subject, consider splitting.
 - **No em-dashes** (—) in committed text. Hyphens or commas instead.
 
+## The public demo
+
+`astrolab-demo.benscholer.com` runs the same image as production with `ASTROLAB_DEMO=1`. In
+that mode `server/demo.py` refuses every request that isn't a GET, HEAD or OPTIONS, and the
+background workers stay off. `tests/test_demo.py` walks every route to check, so a new
+endpoint is covered without anyone adding it to a list.
+
+The demo's data is a scrubbed copy of a few targets from my instance. To refresh it, run
+`scripts/publish_demo_seed.sh`. It builds the seed (`scripts/build_demo_seed.py`), shows what
+is in it, and asks before it pushes an image. Then put the new digest in `demo.seedImage` in
+`homelab-config`. The builder keeps an allow-list, so a new setting or header key stays out
+until someone adds it, and it refuses to finish if its leak scan finds the real site or the
+scope token.
+
 ## License
 
 The code is MIT (see `LICENSE`). The vendored OpenNGC catalog under

@@ -1,0 +1,79 @@
+"""The demo's seed builder keeps only what it is told to and rebuilds settings from nothing.
+
+This runs the builder on a freshly migrated database, so a schema change that breaks it fails
+here, on the pull request that caused it, not months later when the demo is refreshed.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from scripts import build_demo_seed as seed
+from server.catalog.db import open_db
+
+
+def _real_db(tmp_path: Path) -> Path:
+    path = tmp_path / "real.sqlite"
+    with open_db(path) as conn:
+        conn.execute("insert into targets(name) values ('C 20'), ('M 99')")
+        for key, value in {
+            "site_latitude": 44.0153,
+            "site_longitude": -121.3462,
+            "site_elevation_m": 1100.0,
+            "scope_service_token": "secret-token-0123456789",
+            "scope_horizon_points": [[0, 12.5], [90, 30.0]],
+            "capture_root": "/captures",
+        }.items():
+            conn.execute(
+                "insert into settings(key, value_json, updated_at) values (?, ?, 'x')",
+                (key, json.dumps(value)),
+            )
+        conn.commit()
+    return path
+
+
+def test_settings_are_rebuilt_from_nothing(tmp_path):
+    out, info = seed.build(str(_real_db(tmp_path)), ["C 20"], [])
+    conn = sqlite3.connect(out)
+    saved = {k: json.loads(v) for k, v in conn.execute("select key, value_json from settings")}
+    assert set(saved) == {
+        "site_latitude", "site_longitude", "site_elevation_m",
+        "scope_service_url", "cache_root", "cache_max_bytes",
+    }  # fmt: skip
+    assert (saved["site_latitude"], saved["site_longitude"]) == seed.DEMO_SITE[:2]
+    blob = Path(out).read_bytes()
+    for secret in (b"secret-token-0123456789", b"44.0153", b"121.3462", b"horizon"):
+        assert secret not in blob
+    # The real values were noticed, so the leak scan has something to look for.
+    assert any("secret-token" in n for n in seed.needles(info["real_site"]))
+
+
+def test_only_the_asked_for_targets_are_kept(tmp_path):
+    out, _ = seed.build(str(_real_db(tmp_path)), ["C 20"], [])
+    names = [r[0] for r in sqlite3.connect(out).execute("select name from targets")]
+    assert names == ["C 20"]
+
+
+def test_the_app_starts_in_demo_mode_on_the_seed(tmp_path, monkeypatch):
+    out, _ = seed.build(str(_real_db(tmp_path)), ["C 20"], [])
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "astrolab.sqlite").write_bytes(Path(out).read_bytes())
+    monkeypatch.setenv("ASTROLAB_HOME", str(home))
+    monkeypatch.setenv("ASTROLAB_CACHE_ROOT_DEFAULT", str(tmp_path / "cache"))
+    # Settings say /cache, which a test machine does not have; the setting is what the pod uses.
+    conn = sqlite3.connect(home / "astrolab.sqlite")
+    conn.execute("update settings set value_json=? where key='cache_root'",
+                 (json.dumps(str(tmp_path / "cache")),))  # fmt: skip
+    conn.commit()
+    conn.close()
+    from server.api import app
+    from server.demo import ReadOnlyDemoMiddleware
+
+    with TestClient(ReadOnlyDemoMiddleware(app)) as client:
+        assert client.get("/api/targets").status_code == 200
+        assert client.post("/api/projects", json={}).status_code == 403
