@@ -10,6 +10,7 @@ the downscale node settles.
 
 from __future__ import annotations
 
+import sqlite3
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -473,3 +474,136 @@ def test_a_session_does_not_amend_after_an_undo(pm) -> None:
     manager.revert(project.id, 0)
     manager.patch(project.id, overrides={"ds": {"target_size_px": 16}}, session="a")
     assert [h.seq for h in project.history] == [0, 1, 2]
+
+
+# ---- locked catalog DB ---------------------------------------------------------
+
+
+def _create(manager: ProjectManager):
+    return manager.create(
+        name="locked",
+        template=_make_template(),
+        base_job=_make_job(),
+        source_session_ids=[],
+    )
+
+
+def _reload(manager: ProjectManager, pid: str):
+    manager.reset_for_tests(db_path=manager._db_path)
+    manager.rehydrate()
+    return manager.get(pid)
+
+
+def test_persist_retries_when_opening_the_db_is_locked(pm, monkeypatch) -> None:
+    """A lock while opening the DB (e.g. inside migrate()) is retried and
+    the row is still written, instead of being logged and dropped."""
+    manager, _ = pm
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    real_conn = manager._conn
+    calls: list[int] = []
+
+    def locked_once() -> sqlite3.Connection:
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real_conn()
+
+    monkeypatch.setattr(manager, "_conn", locked_once)
+    project = _create(manager)
+    # insert: 1 locked + 1 ok, history entry: 1 ok
+    assert len(calls) == 3
+
+    monkeypatch.setattr(manager, "_conn", real_conn)
+    reloaded = _reload(manager, project.id)
+    assert reloaded is not None
+    assert [h.seq for h in reloaded.history] == [0]
+
+
+class _LockedOnFirstExecute:
+    """Wraps a real connection; the first execute() fails as locked."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+        self.raised = False
+
+    def execute(self, *args, **kwargs):
+        if not self.raised:
+            self.raised = True
+            raise sqlite3.OperationalError("database is locked")
+        return self._conn.execute(*args, **kwargs)
+
+    def __enter__(self):
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._conn.__exit__(*exc)
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def test_persist_retries_when_the_write_is_locked(pm, monkeypatch) -> None:
+    """A lock on the INSERT itself is retried on a fresh connection and the
+    row is written once."""
+    manager, _ = pm
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    real_conn = manager._conn
+    wrappers: list[_LockedOnFirstExecute] = []
+
+    def conn_locked_on_first_write():
+        if not wrappers:
+            wrappers.append(_LockedOnFirstExecute(real_conn()))
+            return wrappers[0]
+        return real_conn()
+
+    monkeypatch.setattr(manager, "_conn", conn_locked_on_first_write)
+    project = _create(manager)
+    assert wrappers[0].raised
+
+    monkeypatch.setattr(manager, "_conn", real_conn)
+    reloaded = _reload(manager, project.id)
+    assert reloaded is not None
+    assert [h.seq for h in reloaded.history] == [0]
+
+
+def test_persist_still_locked_after_retries_is_logged_not_raised(
+    pm, monkeypatch, caplog
+) -> None:
+    """When the DB stays locked, the write is dropped and logged, as before
+    the retries: create() must not start raising."""
+    manager, _ = pm
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    real_conn = manager._conn
+    calls: list[int] = []
+
+    def always_locked() -> sqlite3.Connection:
+        calls.append(1)
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(manager, "_conn", always_locked)
+    with caplog.at_level("ERROR", logger="astrolab.projects"):
+        project = _create(manager)
+    # 8 attempts each for the project row and the history entry
+    assert len(calls) == 16
+    assert "still locked after retries" in caplog.text
+
+    monkeypatch.setattr(manager, "_conn", real_conn)
+    assert _reload(manager, project.id) is None
+
+
+def test_persist_does_not_retry_other_db_errors(pm, monkeypatch) -> None:
+    """Errors other than locked/busy are logged and dropped on the first
+    attempt, unchanged."""
+    manager, _ = pm
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    calls: list[int] = []
+
+    def broken() -> sqlite3.Connection:
+        calls.append(1)
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(manager, "_conn", broken)
+    _create(manager)
+    # one attempt each for the project row and the history entry
+    assert len(calls) == 2

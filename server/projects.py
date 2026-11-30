@@ -29,6 +29,7 @@ terms of "my Wizard Nebula edit" not "this single output".)
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import sqlite3
@@ -40,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from .catalog.db import connect as open_catalog_db
+from .catalog.db import is_locked_error, retry_on_locked
 from .jobs import JobManager
 from .models import Job, Template
 
@@ -48,6 +50,30 @@ log = logging.getLogger("astrolab.projects")
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _retry_persist_on_locked(fn):
+    """Retry a `_persist_*` write while the catalog DB is locked.
+
+    The `_persist_*` methods log and drop DB errors, so callers never see
+    one. They re-raise only the locked/busy errors, which this retries
+    with `retry_on_locked`. If the DB is still locked after the last
+    attempt, the write is logged and dropped as before, so callers still
+    never see an exception from it.
+    """
+    retried = retry_on_locked(fn)
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return retried(*args, **kwargs)
+        except sqlite3.OperationalError as exc:
+            if not is_locked_error(exc):
+                raise
+            log.exception("catalog DB still locked after retries in %s", fn.__name__)
+            return None
+
+    return wrapper
 
 
 def _deep_merge_overrides(
@@ -814,10 +840,13 @@ class ProjectManager:
     def _conn(self) -> sqlite3.Connection:
         return open_catalog_db(self._db_path)
 
+    @_retry_persist_on_locked
     def _persist_project(self, project: Project, *, kind: str) -> None:
         try:
             conn = self._conn()
-        except Exception:
+        except Exception as exc:
+            if is_locked_error(exc):
+                raise
             log.exception("could not open catalog DB for project persistence")
             return
         try:
@@ -864,11 +893,14 @@ class ProjectManager:
                             project.id,
                         ),
                     )
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            if is_locked_error(exc):
+                raise
             log.exception("DB write failed for project %s", project.id)
         finally:
             conn.close()
 
+    @_retry_persist_on_locked
     def _persist_project_full(self, project: Project) -> None:
         """Rewrite the project row's base_job_json + source_session_ids
         alongside the usual mutable columns. Used by swap_sessions, which
@@ -877,7 +909,9 @@ class ProjectManager:
         """
         try:
             conn = self._conn()
-        except Exception:
+        except Exception as exc:
+            if is_locked_error(exc):
+                raise
             log.exception("could not open catalog DB for project persistence")
             return
         try:
@@ -902,11 +936,14 @@ class ProjectManager:
                         project.id,
                     ),
                 )
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            if is_locked_error(exc):
+                raise
             log.exception("DB write failed for project %s", project.id)
         finally:
             conn.close()
 
+    @_retry_persist_on_locked
     def _persist_project_template(self, project: Project) -> None:
         """Rewrite the project row's `template_json` + `template_version`
         alongside `base_job_json` (which carries the new template_version).
@@ -916,7 +953,9 @@ class ProjectManager:
         """
         try:
             conn = self._conn()
-        except Exception:
+        except Exception as exc:
+            if is_locked_error(exc):
+                raise
             log.exception("could not open catalog DB for project persistence")
             return
         try:
@@ -937,15 +976,20 @@ class ProjectManager:
                         project.id,
                     ),
                 )
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            if is_locked_error(exc):
+                raise
             log.exception("DB write failed during template upgrade for %s", project.id)
         finally:
             conn.close()
 
+    @_retry_persist_on_locked
     def _persist_history_entry(self, project_id: str, entry: HistoryEntry) -> None:
         try:
             conn = self._conn()
-        except Exception:
+        except Exception as exc:
+            if is_locked_error(exc):
+                raise
             return
         try:
             with conn:
@@ -967,11 +1011,14 @@ class ProjectManager:
                         json.dumps(entry.snapshot) if entry.snapshot is not None else None,
                     ),
                 )
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            if is_locked_error(exc):
+                raise
             log.exception("DB write failed for history on project %s", project_id)
         finally:
             conn.close()
 
+    @_retry_persist_on_locked
     def _persist_history_entry_replace(
         self, project_id: str, entry: HistoryEntry
     ) -> None:
@@ -980,7 +1027,9 @@ class ProjectManager:
         UNIQUE (project_id, seq) constraint isn't disturbed."""
         try:
             conn = self._conn()
-        except Exception:
+        except Exception as exc:
+            if is_locked_error(exc):
+                raise
             return
         try:
             with conn:
@@ -1001,7 +1050,9 @@ class ProjectManager:
                         entry.seq,
                     ),
                 )
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            if is_locked_error(exc):
+                raise
             log.exception(
                 "DB write failed replacing history on project %s seq=%d",
                 project_id, entry.seq,
