@@ -71,9 +71,27 @@ def test_the_app_starts_in_demo_mode_on_the_seed(tmp_path, monkeypatch):
                  (json.dumps(str(tmp_path / "cache")),))  # fmt: skip
     conn.commit()
     conn.close()
+    for name, data in seed.pano_files():
+        path = home / name.removeprefix("data/")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    from server import api
     from server.api import app
     from server.demo import ReadOnlyDemoMiddleware
+    from server.scope_pano import PanoScanner
+
+    # Another test may have imported the app first, with a different home.
+    monkeypatch.setattr(api, "scope_pano", PanoScanner(home / "pano"))
 
     with TestClient(ReadOnlyDemoMiddleware(app)) as client:
         assert client.get("/api/targets").status_code == 200
         assert client.post("/api/projects", json={}).status_code == 403
+        horizon = client.get("/api/scope/horizon")
+        assert horizon.status_code == 200
+        assert len(horizon.json()["alt"]) == 360
+
+
+def test_no_targets_keeps_the_whole_library(tmp_path):
+    out, _ = seed.build(str(_real_db(tmp_path)), [], [])
+    names = sorted(r[0] for r in sqlite3.connect(out).execute("select name from targets"))
+    assert names == ["C 20", "M 99"]

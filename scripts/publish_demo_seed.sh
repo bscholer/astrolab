@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the scrubbed seed from the running instance and publish it as an image for the demo.
 #
-#   scripts/publish_demo_seed.sh            # build, look at the report, then push
+#   scripts/publish_demo_seed.sh            # the whole library: build, look, then push
 #   TARGETS="C 20,M 33,NGC 6960" ALSO="C 34" scripts/publish_demo_seed.sh
 #
 # Needs kubectl access to the astrolab namespace, docker with buildx, and a ghcr.io login that
@@ -14,8 +14,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-TARGETS="${TARGETS:-C 20,M 33,NGC 6960}"
-ALSO="${ALSO:-C 34}"
+TARGETS="${TARGETS:-}"
+ALSO="${ALSO:-}"
 IMAGE="${IMAGE:-ghcr.io/bscholer/astrolab-demo-seed}"
 TAG="${TAG:-$(date +%Y-%m-%d)}"
 PLATFORM="${PLATFORM:-linux/amd64}"
