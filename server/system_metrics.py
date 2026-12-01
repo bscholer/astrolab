@@ -349,12 +349,16 @@ def _job_step_state(
             if nid not in completed_nodes:
                 last_started = nid
                 fractions.setdefault(nid, 0.0)
-        elif ev.type == "node_progress" and nid is not None:
-            if nid not in completed_nodes and ev.fraction is not None:
-                prev = fractions.get(nid, 0.0)
-                # Clamp to [0, 1] and stay monotone per node so a stray late
-                # event below the high-water mark doesn't yank the bar back.
-                fractions[nid] = max(prev, min(1.0, float(ev.fraction)))
+        elif (
+            ev.type == "node_progress"
+            and nid is not None
+            and nid not in completed_nodes
+            and ev.fraction is not None
+        ):
+            prev = fractions.get(nid, 0.0)
+            # Clamp to [0, 1] and stay monotone per node so a stray late
+            # event below the high-water mark doesn't yank the bar back.
+            fractions[nid] = max(prev, min(1.0, float(ev.fraction)))
 
     completed = len(completed_nodes)
     current_fraction = 0.0
