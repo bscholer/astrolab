@@ -7,7 +7,7 @@ requires-python = ">=3.12"
 dependencies = [
     "pydantic>=2.7",
     "pyyaml>=6.0",
-    "pillow>=10.0",
+    "pillow>=13.0.0",
     "astropy>=6.1",
     "tifffile>=2024.1",
     "imagecodecs>=2024.1",
