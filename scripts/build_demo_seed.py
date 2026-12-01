@@ -3,12 +3,12 @@
 Standard library only, so it can be piped into a running instance without installing
 anything, and it only reads from that instance:
 
-    kubectl -n astrolab exec -i deploy/astrolab -- python - \\
-        --targets "C 20,M 33,NGC 6960" < scripts/build_demo_seed.py > seed.tar
+    kubectl -n astrolab exec -i deploy/astrolab -- python - < scripts/build_demo_seed.py > seed.tar
 
-The tar holds `data/` (the catalog, a few target pictures) and `cache/` (the finished
-images the projects point at), ready to copy over the demo's /data and /cache. The report
-goes to stderr. Nothing leaves this process except the tar.
+With no --targets it keeps the whole library. The tar holds `data/` (the catalog, target
+pictures, a made-up horizon scan) and `cache/` (the finished images the projects point
+at), ready to copy over the demo's /data and /cache. The report goes to stderr. Nothing
+leaves this process except the tar.
 
 Privacy: this keeps an allow-list, not a block-list. The settings table is rebuilt from
 nothing (the real one has the site, the scope token, the horizon and sky-map scans), FITS
@@ -23,6 +23,7 @@ import argparse
 import contextlib
 import io
 import json
+import math
 import os
 import re
 import sqlite3
@@ -34,6 +35,7 @@ import time
 # The demo's made-up site: a rounded spot in the Bend, OR area, the same as the chart's.
 DEMO_SITE = (44.06, -121.31, 1100.0)
 DEMO_SCOPE_URL = "http://astrolab-demo-fakescope:9902"
+DEMO_PANO_SCAN = "demo-yard"
 
 HEADER_KEYS = {
     "BAYERPAT", "CAMERA", "DATE-OBS", "DEC", "DET-TEMP", "EXPTIME", "FILTER", "FOCALLEN",
@@ -90,11 +92,17 @@ def build(src_path: str, targets: list[str], extra_projects: list[str]) -> tuple
 
     # Targets by name; projects by name prefix (the Veil is also a "C 34" project).
     names = targets + extra_projects
-    target_ids = pick(dst, f"select id from targets where name in ({q(len(targets))})", targets)
     projects = dst.execute("select id,name from projects").fetchall()
-    project_ids = [
-        pid for pid, name in projects if any(name == n or name.startswith(n + " (") for n in names)
-    ]
+    if targets:
+        target_ids = pick(dst, f"select id from targets where name in ({q(len(targets))})", targets)
+        project_ids = [
+            pid
+            for pid, name in projects
+            if any(name == n or name.startswith(n + " (") for n in names)
+        ]
+    else:
+        target_ids = pick(dst, "select id from targets")
+        project_ids = [pid for pid, _ in projects]
     session_ids = pick(
         dst, f"select id from sessions where target_id in ({q(len(target_ids))})", target_ids
     )
@@ -178,6 +186,32 @@ def final_images(db_path: str) -> dict[str, str]:
     return found
 
 
+def fake_horizon() -> dict:
+    """A made-up yard: a tree line to the north, a house to the east, a low ridge west."""
+    alt = []
+    for az in range(360):
+        a = 8.0 + 4.0 * math.sin(math.radians(az * 3)) + 2.0 * math.sin(math.radians(az * 11))
+        if az >= 330 or az <= 40:
+            a += 14.0 + 6.0 * math.sin(math.radians(az * 17)) ** 2
+        if 75 <= az <= 115:
+            a = max(a, 28.0 - abs(az - 95) * 0.2)
+        if 240 <= az <= 290:
+            a += 6.0 * math.sin(math.radians((az - 240) * 3.6))
+        alt.append(round(max(a, 2.0), 2))
+    return {"step_deg": 1.0, "alt": alt, "compass": True, "scan": DEMO_PANO_SCAN}
+
+
+def pano_files() -> list[tuple[str, bytes]]:
+    """A scan folder that /api/scope/horizon reads, with no pictures of a real yard."""
+    root = f"data/pano/{DEMO_PANO_SCAN}"
+    result = {"tiles": 0, "used": 0, "compass": True, "alt_top": 90.0}
+    return [
+        (f"{root}/manifest.json", json.dumps({"tiles": []}).encode()),
+        (f"{root}/pano.json", json.dumps(result).encode()),
+        (f"{root}/horizon.json", json.dumps(fake_horizon()).encode()),
+    ]
+
+
 def reencode(path: str) -> bytes:
     """The PNG without its metadata chunks. Falls back to the raw bytes if Pillow is missing."""
     try:
@@ -215,7 +249,7 @@ def needles(real: dict) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--targets", required=True, help="comma-separated target names")
+    ap.add_argument("--targets", default="", help="comma-separated target names (default: all)")
     ap.add_argument("--also-projects", default="", help="more project names to keep")
     ap.add_argument("--db", default="/data/astrolab.sqlite")
     ap.add_argument("--target-images", default="/data/target_images")
@@ -276,6 +310,9 @@ def main() -> int:
                     data = f.read()
                 scan(p, data)
                 pending.append((f"data/target_images/{fn}", data))
+    for name, data in pano_files():
+        scan(name, data)
+        pending.append((name, data))
     tar_mb = sum(len(d) for _, d in pending) / 1048576
     log(f"== images: {total / 1048576:.0f} MB; tar total ~{tar_mb:.0f} MB")
 
