@@ -16,7 +16,7 @@ ARG BASE=ubuntu:24.04
 # ---------------------------------------------------------------------------
 # Stage 1: build the SvelteKit UI
 # ---------------------------------------------------------------------------
-FROM node:20-slim AS ui-builder
+FROM node:26-slim AS ui-builder
 
 WORKDIR /ui
 COPY ui/package.json ui/package-lock.json ./
