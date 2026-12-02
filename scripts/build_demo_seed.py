@@ -320,9 +320,23 @@ def fetch_preview(node_hash: str, port: str) -> bytes | None:
     url = f"http://127.0.0.1:8000/api/preview/{node_hash}/{urllib.parse.quote(port)}?fmt=png"
     try:
         with urllib.request.urlopen(url, timeout=300) as r:
-            return r.read()
+            data = r.read()
+        if too_dark(data):
+            with urllib.request.urlopen(url + "&force_stretch=1", timeout=300) as r:
+                data = r.read()
+        return data
     except OSError:
         return None
+
+
+def too_dark(png: bytes) -> bool:
+    """A step's preview that came out black because its linear data was not stretched."""
+    try:
+        from PIL import Image, ImageStat  # type: ignore[import-not-found]
+
+        return ImageStat.Stat(Image.open(io.BytesIO(png)).convert("L")).mean[0] < 6
+    except (ImportError, OSError):
+        return False
 
 
 def node_entries(db_path: str) -> list[tuple[str, bytes]]:
@@ -336,6 +350,7 @@ def node_entries(db_path: str) -> list[tuple[str, bytes]]:
         "join jobs j on j.id = h.job_id"
     ).fetchall()
     fits_ports: dict[str, set[str]] = {}
+    stand_in: dict[str, str] = {}
     nodes: dict[str, str] = {}
     for pid, template_json, hashes_json in rows:
         hashes = json.loads(hashes_json or "{}")
@@ -347,33 +362,37 @@ def node_entries(db_path: str) -> list[tuple[str, bytes]]:
             fits_ports.setdefault(base[0], set()).add(base[1])
         crop = crop_source(template_json)
         if crop and hashes.get(crop[0]):
-            fits_ports.setdefault(hashes[crop[0]], set()).add(crop[1])
+            src = hashes[crop[0]]
+            if not os.path.isfile(f"/cache/{src}/_outputs.json") and hashes.get("crop"):
+                stand_in[src] = hashes["crop"]
+            fits_ports.setdefault(src, set()).add(crop[1])
     conn.close()
 
-    jobs: list[tuple[str, str, dict]] = []
-    for h in nodes:
+    jobs: list[tuple[str, str, dict, str]] = []
+    for h in {*nodes, *stand_in}:
+        source = stand_in.get(h, h)  # a step the cache dropped is drawn from the crop's output
         try:
-            with open(f"/cache/{h}/_outputs.json") as f:
+            with open(f"/cache/{source}/_outputs.json") as f:
                 manifest = json.load(f)
         except (OSError, ValueError):
             continue
         for port, spec in manifest.items():
-            jobs.append((h, port, spec))
+            jobs.append((h, port, spec, source))
 
     def work(job):
-        h, port, spec = job
+        h, port, spec, source = job
         if port in fits_ports.get(h, ()):
             try:
-                return job, small_fits(os.path.join("/cache", h, spec["path"])), "fits"
+                return job, small_fits(os.path.join("/cache", source, spec["path"])), "fits"
             except (OSError, KeyError, ValueError):
                 return job, None, "fits"
-        return job, fetch_preview(h, port), "png"
+        return job, fetch_preview(source, port), "png"
 
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         done = list(pool.map(work, jobs))
     files: list[tuple[str, bytes]] = []
     manifests: dict[str, dict] = {}
-    for n, ((h, port, spec), data, kind) in enumerate(done):
+    for n, ((h, port, spec, _), data, kind) in enumerate(done):
         if not data:
             continue
         name = f"seed_{n}.{'fits' if kind == 'fits' else 'png'}"
@@ -381,7 +400,7 @@ def node_entries(db_path: str) -> list[tuple[str, bytes]]:
             **spec,
             "path": name,
             "type": "image/png" if kind == "png" else spec.get("type", "image/fits"),
-            "display_ready": False if kind == "png" else spec.get("display_ready", False),
+            "display_ready": False,
         }
         files.append((f"cache/{h}/{name}", data))
     for h, manifest in manifests.items():
@@ -468,7 +487,9 @@ def fake_wide_jpeg(horizon: dict) -> bytes | None:
                 if 0 <= x + dx < w and 0 <= y + dy < h:
                     px[x + dx, y + dy] = (v // 2, v // 2, v // 2 + 8)
     for x in range(w):
-        a = horizon["alt"][int((az0 + (x / w - 0.5) * fov) % 360)]
+        az = (az0 + (x / w - 0.5) * fov) % 360
+        i, f = int(az), az % 1
+        a = horizon["alt"][i] * (1 - f) + horizon["alt"][(i + 1) % 360] * f
         top = max(0, int((0.5 - (a - alt_c) / fov_v) * h))
         for y in range(top, h):
             px[x, y] = (7, 8, 10)
