@@ -20,6 +20,7 @@ strings in everything it is about to write, and the build fails if it finds any.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import io
 import json
@@ -31,6 +32,8 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.parse
+import urllib.request
 
 # The demo's made-up site: a rounded spot in the Bend, OR area, the same as the chart's.
 DEMO_SITE = (44.06, -121.31, 1100.0)
@@ -175,6 +178,7 @@ def build(src_path: str, targets: list[str], extra_projects: list[str]) -> tuple
         "scope_service_url": DEMO_SCOPE_URL,
         "cache_root": "/cache",
         "cache_max_bytes": CACHE_MAX_BYTES,
+        "scope_skymap": fake_skymap(fake_horizon()),
     }.items():
         dst.execute("insert into settings values (?,?,?)", (k, json.dumps(v), now))
 
@@ -232,7 +236,12 @@ def pano_files() -> list[tuple[str, bytes]]:
         (f"{root}/horizon.json", json.dumps(horizon).encode()),
     ]
     jpeg = fake_pano_jpeg(horizon, width)
-    return files + ([(f"{root}/pano.jpg", jpeg)] if jpeg else [])
+    mask = fake_sky_mask(horizon)
+    return (
+        files
+        + ([(f"{root}/pano.jpg", jpeg)] if jpeg else [])
+        + ([(f"{root}/sky_auto.png", mask)] if mask else [])
+    )
 
 
 FINISH_KINDS = {
@@ -240,6 +249,11 @@ FINISH_KINDS = {
     "starnet_extract", "starnet_replace", "starnet_recombine", "save_image",
 }  # fmt: skip
 PREVIEW_EDGE = 1024
+WCS_KEYS = {
+    "CTYPE1", "CTYPE2", "CRVAL1", "CRVAL2", "CUNIT1", "CUNIT2", "EQUINOX", "RADESYS",
+    "LONPOLE", "LATPOLE", "PC1_1", "PC1_2", "PC2_1", "PC2_2", "CROTA1", "CROTA2",
+}  # fmt: skip
+WCS_PER_PIXEL = ("CD1_1", "CD1_2", "CD2_1", "CD2_2", "CDELT1", "CDELT2")
 
 
 def finishing_base(conn: sqlite3.Connection, project_id: str) -> tuple[str, str] | None:
@@ -273,13 +287,14 @@ def small_fits(path: str) -> bytes | None:
         return None
     with fits.open(path, memmap=False) as hdul:
         data = np.nan_to_num(np.asarray(hdul[0].data, dtype=np.float32))
-        keep = {
-            k: hdul[0].header[k]
-            for k in (HEADER_KEYS | {"ROWORDER"}) - {"NAXIS1", "NAXIS2"}
-            if k in hdul[0].header
-        }
+        header = hdul[0].header
+        keys = (HEADER_KEYS | WCS_KEYS | {"ROWORDER"}) - {"NAXIS1", "NAXIS2"}
+        keep = {k: header[k] for k in keys if k in header}
+        solved = {k: header[k] for k in (*WCS_PER_PIXEL, "CRPIX1", "CRPIX2") if k in header}
     planes = data if data.ndim == 3 else data[None]
     f = max(1, math.ceil(max(planes.shape[1:]) / PREVIEW_EDGE))
+    for k, v in solved.items():
+        keep[k] = (v - 0.5) / f + 0.5 if k.startswith("CRPIX") else v * f
     h, w = planes.shape[1] // f * f, planes.shape[2] // f * f
     small = planes[:, :h, :w].reshape(planes.shape[0], h // f, f, w // f, f).mean(axis=(2, 4))
     out = io.BytesIO()
@@ -288,32 +303,214 @@ def small_fits(path: str) -> bytes | None:
     return out.getvalue()
 
 
-def preview_bases(db_path: str) -> list[tuple[str, bytes]]:
-    """Cache entries the editor's quick preview reads, so the palette tiles render in the demo."""
+def crop_source(template_json: str) -> tuple[str, str] | None:
+    """(node id, port) feeding the crop step, whose picture the crop editor frames."""
+    try:
+        for node in json.loads(template_json)["nodes"]:
+            if node["kind"] == "crop":
+                node_id, port = node["inputs"]["image"].split(".", 1)
+                return node_id, port
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def fetch_preview(node_hash: str, port: str) -> bytes | None:
+    """The 512 px preview the running app draws for a node output (it caches it too)."""
+    url = f"http://127.0.0.1:8000/api/preview/{node_hash}/{urllib.parse.quote(port)}?fmt=png"
+    try:
+        with urllib.request.urlopen(url, timeout=300) as r:
+            return r.read()
+    except OSError:
+        return None
+
+
+def node_entries(db_path: str) -> list[tuple[str, bytes]]:
+    """Cache entries for each kept project's steps, so the pipeline tiles, the crop editor and
+    the palette tiles draw in the demo. Most steps carry only their preview as a PNG; the
+    crop's input and the finishing base carry a small FITS the editor works from."""
     conn = sqlite3.connect(db_path)
-    files: list[tuple[str, bytes]] = []
-    for (pid,) in conn.execute("select id from projects").fetchall():
+    rows = conn.execute(
+        "select p.id, p.template_json, j.node_hashes_json from projects p "
+        "join project_history h on h.project_id = p.id and h.seq = p.current_seq "
+        "join jobs j on j.id = h.job_id"
+    ).fetchall()
+    fits_ports: dict[str, set[str]] = {}
+    nodes: dict[str, str] = {}
+    for pid, template_json, hashes_json in rows:
+        hashes = json.loads(hashes_json or "{}")
+        for name, h in hashes.items():
+            if "@" not in name and h:
+                nodes[h] = name
         base = finishing_base(conn, pid)
-        if base is None:
-            continue
-        node_hash, port = base
-        entry = f"/cache/{node_hash}"
-        try:
-            with open(f"{entry}/_outputs.json") as f:
-                spec = json.load(f)[port]
-            data = small_fits(os.path.join(entry, spec["path"]))
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-        if data is None:
-            continue
-        manifest = {port: {**spec, "path": "base.fits"}}
-        root = entry.lstrip("/")
-        files += [
-            (f"{root}/_done", b""),
-            (f"{root}/_outputs.json", json.dumps(manifest).encode()),
-            (f"{root}/base.fits", data),
-        ]
+        if base:
+            fits_ports.setdefault(base[0], set()).add(base[1])
+        crop = crop_source(template_json)
+        if crop and hashes.get(crop[0]):
+            fits_ports.setdefault(hashes[crop[0]], set()).add(crop[1])
     conn.close()
+
+    jobs: list[tuple[str, str, dict]] = []
+    for h in nodes:
+        try:
+            with open(f"/cache/{h}/_outputs.json") as f:
+                manifest = json.load(f)
+        except (OSError, ValueError):
+            continue
+        for port, spec in manifest.items():
+            jobs.append((h, port, spec))
+
+    def work(job):
+        h, port, spec = job
+        if port in fits_ports.get(h, ()):
+            try:
+                return job, small_fits(os.path.join("/cache", h, spec["path"])), "fits"
+            except (OSError, KeyError, ValueError):
+                return job, None, "fits"
+        return job, fetch_preview(h, port), "png"
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        done = list(pool.map(work, jobs))
+    files: list[tuple[str, bytes]] = []
+    manifests: dict[str, dict] = {}
+    for n, ((h, port, spec), data, kind) in enumerate(done):
+        if not data:
+            continue
+        name = f"seed_{n}.{'fits' if kind == 'fits' else 'png'}"
+        manifests.setdefault(h, {})[port] = {
+            **spec,
+            "path": name,
+            "type": "image/png" if kind == "png" else spec.get("type", "image/fits"),
+            "display_ready": False if kind == "png" else spec.get("display_ready", False),
+        }
+        files.append((f"cache/{h}/{name}", data))
+    for h, manifest in manifests.items():
+        files += [
+            (f"cache/{h}/_done", b""),
+            (f"cache/{h}/_outputs.json", json.dumps(manifest).encode()),
+        ]
+    return files
+
+
+def fake_skymap(horizon: dict) -> dict:
+    """What a few weeks of nights would have taught the scheduler about the made-up yard."""
+    nights = [f"2026-11-{d:02d}" for d in (3, 6, 9, 12, 15, 19)]
+    cells: dict[str, dict] = {}
+    for alt in range(0, 90, 5):
+        for az in range(0, 360, 5):
+            edge = horizon["alt"][az + 2]
+            if alt >= edge + 5:
+                good = 10 + (alt + az) % 9
+                cells[f"{alt}/{az}"] = {"good": good, "failed": 1, "nights": nights[:4]}
+            elif alt + 5 <= edge:
+                cells[f"{alt}/{az}"] = {"good": 0, "failed": 14 + az % 7, "nights": nights}
+            elif (alt + az) % 3:
+                cells[f"{alt}/{az}"] = {"good": 2, "failed": 3, "nights": nights[:2]}
+    return cells
+
+
+def fake_sky_mask(horizon: dict) -> bytes | None:
+    """The sky test's result for the drawn panorama: sky above the horizon, ground below."""
+    try:
+        from PIL import Image, ImageDraw  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    w, h = 2048, 1024
+    img = Image.new("L", (w, h), 128)
+    draw = ImageDraw.Draw(img)
+    bottom = int(120 / 180 * h)
+    for x in range(w):
+        top = int((90 - horizon["alt"][int(x / w * 360) % 360]) / 180 * h)
+        draw.line([(x, 0), (x, top - 1)], fill=255)
+        draw.line([(x, top), (x, bottom)], fill=0)
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
+
+
+def fake_wide_jpeg(horizon: dict) -> bytes | None:
+    """A drawn wide-camera view: night sky, a faint Milky Way, stars and the yard skyline."""
+    try:
+        import random
+
+        import numpy as np  # type: ignore[import-not-found]
+        from PIL import Image, ImageFilter  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    w, h, az0, fov, alt_c = 1280, 720, 150.0, 45.0, 18.0
+    fov_v = fov * h / w
+    rng = np.random.default_rng(3)
+    alt = alt_c + (0.5 - (np.arange(h) + 0.5) / h) * fov_v
+    base = np.stack(
+        [8 + 22 * np.exp(-alt / 14), 11 + 26 * np.exp(-alt / 14), 26 + 44 * np.exp(-alt / 16)], -1
+    )
+    img = np.repeat(base[:, None, :], w, axis=1)
+    yy, xx = np.mgrid[0:h, 0:w]
+    band = np.exp(-((((xx - w * 0.55) * 0.5 + (yy - h * 0.35) * 0.87) / 150.0) ** 2))
+    noise = Image.fromarray((rng.random((h // 8, w // 8)) * 255).astype(np.uint8))
+    noise = (
+        np.asarray(
+            noise.resize((w, h), Image.BICUBIC).filter(ImageFilter.GaussianBlur(6)),
+            dtype=np.float32,
+        )
+        / 255
+    )
+    img += (band * (0.35 + noise))[..., None] * np.array([34, 36, 40.0])
+    pic = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8))
+    px = pic.load()
+    star = random.Random(5)
+    for _ in range(2200):
+        x, y = star.randrange(w), star.randrange(h)
+        v = int(70 + 185 * star.random() ** 5)
+        px[x, y] = (v, v, min(255, v + 12))
+        if v > 190:
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                if 0 <= x + dx < w and 0 <= y + dy < h:
+                    px[x + dx, y + dy] = (v // 2, v // 2, v // 2 + 8)
+    for x in range(w):
+        a = horizon["alt"][int((az0 + (x / w - 0.5) * fov) % 360)]
+        top = max(0, int((0.5 - (a - alt_c) / fov_v) * h))
+        for y in range(top, h):
+            px[x, y] = (7, 8, 10)
+    out = io.BytesIO()
+    pic.save(out, format="JPEG", quality=88)
+    return out.getvalue()
+
+
+def showcase_files(db_path: str) -> list[tuple[str, bytes]]:
+    """The scope page's pictures: the Veil stack, a close-up of it for the tele, a wide sky."""
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+    except ImportError:
+        return []
+    conn = sqlite3.connect(db_path)
+    row = conn.execute(
+        "select j.outputs_json from projects p "
+        "join project_history h on h.project_id = p.id and h.seq = p.current_seq "
+        "join jobs j on j.id = h.job_id where p.name like 'NGC 6960%' order by p.name"
+    ).fetchone()
+    conn.close()
+    files: list[tuple[str, bytes]] = []
+    try:
+        path = json.loads(row[0] or "{}")["image"]["path"] if row else None
+        if path and os.path.isfile(path):
+            img = Image.open(path).convert("RGB")
+            img.thumbnail((1800, 1800))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=88)
+            files.append(("data/showcase/stack.jpg", buf.getvalue()))
+            cw = int(img.width * 0.5)
+            ch = min(img.height, int(cw * 9 / 16))
+            left, top = (img.width - cw) // 2, (img.height - ch) // 2
+            tele = img.crop((left, top, left + cw, top + ch)).resize((1280, 720), Image.LANCZOS)
+            buf = io.BytesIO()
+            tele.save(buf, format="JPEG", quality=88)
+            files.append(("data/showcase/tele.jpg", buf.getvalue()))
+    except (ValueError, KeyError, TypeError, OSError):
+        pass
+    wide = fake_wide_jpeg(fake_horizon())
+    if wide:
+        files.append(("data/showcase/wide.jpg", wide))
     return files
 
 
@@ -460,7 +657,7 @@ def main() -> int:
                     data = f.read()
                 scan(p, data)
                 pending.append((f"data/target_images/{fn}", data))
-    extra_files = [*pano_files(), *preview_bases(db_path)]
+    extra_files = [*pano_files(), *node_entries(db_path), *showcase_files(db_path)]
     for name, data in extra_files:
         scan(name, data)
         pending.append((name, data))

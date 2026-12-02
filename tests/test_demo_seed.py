@@ -42,7 +42,7 @@ def test_settings_are_rebuilt_from_nothing(tmp_path):
     saved = {k: json.loads(v) for k, v in conn.execute("select key, value_json from settings")}
     assert set(saved) == {
         "site_latitude", "site_longitude", "site_elevation_m",
-        "scope_service_url", "cache_root", "cache_max_bytes",
+        "scope_service_url", "cache_root", "cache_max_bytes", "scope_skymap",
     }  # fmt: skip
     assert (saved["site_latitude"], saved["site_longitude"]) == seed.DEMO_SITE[:2]
     blob = Path(out).read_bytes()
@@ -157,3 +157,19 @@ def test_the_seed_has_a_drawn_panorama(tmp_path):
     files = dict(seed.pano_files())
     jpeg = files[f"data/pano/{seed.DEMO_PANO_SCAN}/pano.jpg"]
     assert jpeg[:2] == b"\xff\xd8"
+
+
+def test_the_drawn_yard_has_a_sky_mask_and_wide_view():
+    files = dict(seed.pano_files())
+    assert files[f"data/pano/{seed.DEMO_PANO_SCAN}/sky_auto.png"][:4] == b"\x89PNG"
+    assert seed.fake_wide_jpeg(seed.fake_horizon())[:2] == b"\xff\xd8"
+
+
+def test_the_made_up_sky_map_follows_the_horizon():
+    from server.scope_skymap import verdict
+
+    horizon = seed.fake_horizon()
+    cells = seed.fake_skymap(horizon)
+    kinds = {verdict(c) for c in cells.values()}
+    assert kinds == {"clear", "blocked", "unknown"}
+    assert verdict(cells["80/180"]) == "clear"

@@ -103,7 +103,7 @@ from server.catalog.sky_match import (
 )
 from server.catalog.triage import live_rescue_share
 from server.curator import Curator, purged_names
-from server.demo import ReadOnlyDemoMiddleware, is_demo
+from server.demo import DEMO_WEATHER, ReadOnlyDemoMiddleware, is_demo, showcase
 from server.endpoints import (
     StatusHint,
     ToolAnnotations,
@@ -3776,6 +3776,8 @@ def _scope_warning() -> str | None:
 
 @app.get("/api/scope/weather")
 def scope_weather() -> dict:
+    if is_demo():
+        return DEMO_WEATHER
     try:
         o = _scope_outlook()
     except Exception as exc:
@@ -4127,6 +4129,8 @@ def observe(req: ObserveRequest) -> dict:
 
 @app.get("/api/scope/preview")
 def scope_preview() -> Response:
+    if is_demo():
+        return showcase("stack.jpg", {"X-Scope-Session": "demo"})
     client = _scope_client()
     if client is None:
         raise HTTPException(status_code=400, detail="no scope service configured")
@@ -4432,6 +4436,8 @@ async def get_scope_live(camera: str, request: Request) -> StreamingResponse:
     cam = scope_live.cameras.get(camera)
     if cam is None:
         raise HTTPException(status_code=404, detail="camera is wide or tele")
+    if is_demo():
+        raise HTTPException(status_code=503, detail="the demo has stills only")
     service = get_setting(SETTING_SCOPE_URL, None, db_path=job_manager.db_path)
     url = scope_live.rtsp_url(service, camera)
     if url is None:
@@ -4460,6 +4466,8 @@ def scope_frame(camera: str = Query("wide", pattern="^(tele|wide)$")) -> Respons
     the tele. Requests for the same camera share one grab, and a frame or failure from the
     last few seconds is reused, so open tabs and retries do not pile streams up on the scope.
     """
+    if is_demo():
+        return showcase(f"{camera}.jpg")
     with _frame_locks[camera]:
         last = _frame_last.get(camera)
         if last and time.monotonic() - last[0] < FRAME_FRESH_S:

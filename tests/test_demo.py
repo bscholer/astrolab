@@ -41,6 +41,9 @@ def test_the_quick_preview_post_gets_through(guarded):
     assert resp.status_code != 403
     assert guarded.put("/api/projects/nope/quick-preview", json={}).status_code == 403
     assert guarded.post("/api/projects/nope/quick-preview/extra", json={}).status_code == 403
+    assert guarded.post("/api/framing/abc/image", json={"params": {}}).status_code != 403
+    assert guarded.post("/api/framing/abc/image/box", json={}).status_code != 403
+    assert guarded.post("/api/framing/abc", json={}).status_code == 403
 
 
 def test_unknown_methods_and_paths_are_refused(guarded):
@@ -60,3 +63,19 @@ def test_is_demo_reads_the_environment(monkeypatch):
     assert is_demo()
     monkeypatch.setenv("ASTROLAB_DEMO", "0")
     assert not is_demo()
+
+
+def test_the_scope_page_shows_the_seed_pictures_without_a_scope(guarded, tmp_path, monkeypatch):
+    shots = tmp_path / "showcase"
+    shots.mkdir()
+    for name in ("stack", "wide", "tele"):
+        (shots / f"{name}.jpg").write_bytes(b"\xff\xd8jpeg")
+    monkeypatch.setenv("ASTROLAB_HOME", str(tmp_path))
+    monkeypatch.setenv("ASTROLAB_DEMO", "1")
+    assert guarded.get("/api/scope/preview").headers["content-type"] == "image/jpeg"
+    for camera in ("wide", "tele"):
+        assert guarded.get(f"/api/scope/frame?camera={camera}").status_code == 200
+        assert guarded.get(f"/api/scope/live/{camera}.mjpg").status_code == 503
+    assert guarded.get("/api/scope/weather").json()["warn"] is False
+    (shots / "wide.jpg").unlink()
+    assert guarded.get("/api/scope/frame?camera=wide").status_code == 404
