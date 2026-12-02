@@ -12,7 +12,11 @@ import json
 import os
 import re
 
+from fastapi import HTTPException
+from fastapi.responses import FileResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+from server.paths import astrolab_home
 
 DEMO_ENV = "ASTROLAB_DEMO"
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -20,7 +24,7 @@ READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 BLOCKED_GET_PREFIXES: tuple[str, ...] = ()
 
 # POST routes that only render a picture and change nothing, so the editor's tiles still load.
-READ_ONLY_POSTS = re.compile(r"^/api/projects/[^/]+/quick-preview$")
+READ_ONLY_POSTS = re.compile(r"^/api/(projects/[^/]+/quick-preview|framing/[^/]+/[^/]+(/box)?)$")
 
 _REFUSAL = json.dumps(
     {"detail": "This is a read-only demo. Install astrolab to change things."}
@@ -59,3 +63,23 @@ class ReadOnlyDemoMiddleware:
             await send({"type": "http.response.body", "body": _REFUSAL})
             return
         await self.app(scope, receive, send)
+
+
+def showcase(name: str, headers: dict[str, str] | None = None) -> FileResponse:
+    """A picture the seed carries for the scope page, which has no scope to ask in the demo."""
+    path = astrolab_home() / "showcase" / name
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="no picture")
+    return FileResponse(
+        path, media_type="image/jpeg", headers={"Cache-Control": "no-cache", **(headers or {})}
+    )
+
+
+DEMO_WEATHER = {
+    "max_cloud_pct": 8.0,
+    "mean_cloud_pct": 4.0,
+    "precip_mm": 0.0,
+    "snow_cm": 0.0,
+    "warn": False,
+    "reason": None,
+}
