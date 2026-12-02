@@ -31,6 +31,10 @@ const NODE_DISPLAY_NAMES: Record<string, string> = {
   starnet_replace: 'Synth Stars',
   starnet_recombine: 'Recombine',
   crop: 'Crop',
+  deconvolve: 'Deconvolve',
+  curves: 'Curves',
+  selective_color: 'Selective Color',
+  star_stretch: 'Star Stretch',
   save_image: 'Save Image',
   downscale: 'Downscale'
 };
@@ -40,7 +44,9 @@ const NODE_DISPLAY_NAMES: Record<string, string> = {
 // denoising). Falls back to kind-level naming when there's no entry.
 const NODE_ID_DISPLAY_NAMES: Record<string, string> = {
   graxpert_bg: 'BG Extract',
-  graxpert_denoise: 'Denoise'
+  graxpert_denoise: 'Denoise',
+  star_split: 'Extract Stars (linear)',
+  curves_finish: 'Curves (finish)'
 };
 
 export function nodeDisplayName(kind: string, nodeId?: string): string {

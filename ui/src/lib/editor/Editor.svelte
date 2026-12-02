@@ -248,6 +248,8 @@
     channel_map: 'Coloring', color_balance: 'Balancing color', auto_bp_shift: 'Setting black point',
     stretch: 'Stretching', starnet_extract: 'Finding stars', starnet_replace: 'Rebuilding stars',
     starnet_recombine: 'Finishing', save: 'Saving',
+    star_split: 'Taking out the stars', deconvolve: 'Sharpening', curves: 'Applying curves',
+    selective_color: 'Adjusting colors', curves_finish: 'Applying curves', star_stretch: 'Stretching stars',
   };
   const runningLabel = $derived.by(() => {
     const id = Object.keys(nodeStatus).find((k) => nodeStatus[k] === 'running');

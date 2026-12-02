@@ -38,6 +38,7 @@ from astropy.io import fits
 from pydantic import BaseModel, Field
 
 from nodes.base import Node
+from server import finish_math as fm
 from server.models import Ref, RunContext
 from server.ports import PortType
 from server.registry import register
@@ -57,6 +58,15 @@ class StarnetExtractParams(BaseModel):
                 " more aggressively without blowing out star cores."
             ),
         },
+    )
+    linear: bool = Field(
+        default=False,
+        description="For a linear (unstretched) image: stretch it with a "
+        "midtones curve that has no black point, run StarNet, and undo the "
+        "curve on the starless result, so both layers come out linear. This "
+        "is how StarXterminator is used on linear data and what Siril's "
+        "`starnet -stretch` does.",
+        json_schema_extra={"ui_section": "advanced", "hash_omit_default": True},
     )
     stride: int = Field(
         default=256,
@@ -128,7 +138,14 @@ class StarnetExtractNode(Node[StarnetExtractParams]):
         ctx.progress(0.1, "starnet_extract: FITS -> TIFF")
         in_tiff = out_dir_path / "input.tif"
         out_tiff = out_dir_path / "starless.tif"
-        layout = _fits_to_tiff_uint16(data, in_tiff)
+        midtones = None
+        net_input = data
+        if params.linear:
+            # No black point, so the curve is a bijection on [0, 1] and the
+            # MTF with 1 - m takes the starless result back exactly.
+            midtones = fm.invertible_prestretch(data)
+            net_input = np.asarray(fm.mtf(np.clip(data, 0.0, 1.0), midtones), np.float32)
+        layout = _fits_to_tiff_uint16(net_input, in_tiff)
 
         # StarNet looks for libtensorflow*.so + the .pb model in its CWD or
         # on LD_LIBRARY_PATH. Set both: cwd to the binary's dir (where the
@@ -174,6 +191,10 @@ class StarnetExtractNode(Node[StarnetExtractParams]):
         # TIFF starless back into FITS.
         ctx.progress(0.85, "starnet_extract: TIFF -> FITS")
         starless_data = _tiff_uint16_to_fits_array(out_tiff, layout, data.dtype)
+        if midtones is not None:
+            starless_data = np.asarray(
+                fm.mtf(starless_data.astype(np.float64), 1.0 - midtones), data.dtype
+            )
         fits.PrimaryHDU(data=starless_data, header=header).writeto(starless_out, overwrite=True)
 
         # Stars layer: original - starless, clipped at 0 (occasional small

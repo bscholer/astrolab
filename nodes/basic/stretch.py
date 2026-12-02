@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 
 from nodes._seq_runner import image_ref, quote
 from nodes.base import Node
+from server import finish_math as fm
 from server.models import Ref, RunContext
 from server.ports import PortType
 from server.registry import register
@@ -33,14 +34,17 @@ from server.siril import SirilRuntime, make_progress_handler
 
 
 class StretchParams(BaseModel):
-    method: Literal["autostretch", "auto", "mtf", "asinh"] = Field(
+    method: Literal["autostretch", "auto", "mtf", "asinh", "ghs"] = Field(
         default="autostretch",
         description="Stretch algorithm. 'autostretch' picks shadow/midtone/highlight "
         "automatically (closest to what Siril GUI shows on load). 'auto' measures "
         "the image: it lifts the faint extended signal (galaxy, nebula) to a visible "
         "level and keeps the sky within a set range. 'mtf' is the "
         "classic three-slider midtones transfer function for manual control. "
-        "'asinh' suits galaxy-style images with bright cores and dim halos.",
+        "'asinh' suits galaxy-style images with bright cores and dim halos. "
+        "'ghs' is the generalised hyperbolic stretch: the contrast goes where "
+        "the symmetry point is, by default the sky, so faint nebula just above "
+        "it gets the most.",
         json_schema_extra={
             "agent_hint": (
                 "Choose 'autostretch' for a quick natural look, 'mtf' for precise"
@@ -90,7 +94,7 @@ class StretchParams(BaseModel):
         "background, higher values brighten it.",
         json_schema_extra={
             "hash_precision": 3,
-            "ui_when": {"method": "autostretch"},
+            "ui_when": {"method": ["autostretch", "ghs"]},
             "agent_hint": (
                 "Lower = darker sky background;"
                 " higher = brighter overall image that can look milky."
@@ -107,7 +111,7 @@ class StretchParams(BaseModel):
         "after the stretch, 0-1. Higher is brighter.",
         json_schema_extra={
             "hash_precision": 3,
-            "ui_when": {"method": "auto"},
+            "ui_when": {"method": ["auto", "ghs"]},
             "agent_hint": "Higher brightens the object; the sky follows within its limits.",
         },
     )
@@ -224,6 +228,61 @@ class StretchParams(BaseModel):
         },
     )
 
+    # --- ghs ---
+    # Added after the other methods: hash_omit_default keeps every existing
+    # stretch's cache key as it was.
+    ghs_auto: bool = Field(
+        default=True,
+        description="Pick the black point, strength and symmetry point from the "
+        "image: the nebula lands at the object level and the sky at the target "
+        "background level. Off uses the values below with no black point.",
+        json_schema_extra={"ui_when": {"method": "ghs"}, "hash_omit_default": True},
+    )
+    ghs_strength: float = Field(
+        default=3.0,
+        ge=0.0,
+        le=10.0,
+        description="Stretch factor D, as in Siril's GHS (0-10). Used when auto is off.",
+        json_schema_extra={"hash_precision": 3, "ui_when": {"method": "ghs"},
+                           "hash_omit_default": True},
+    )
+    ghs_b: float = Field(
+        default=6.0,
+        ge=0.0,
+        le=15.0,
+        description="Local intensity b. Higher concentrates the contrast in a "
+        "narrower band around the symmetry point; 0 spreads it out.",
+        json_schema_extra={"hash_precision": 3, "ui_when": {"method": "ghs"},
+                           "hash_omit_default": True},
+    )
+    ghs_sp: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Symmetry point: the level where the stretch is steepest. "
+        "Used when auto is off.",
+        json_schema_extra={"hash_precision": 5, "ui_section": "advanced",
+                           "ui_when": {"method": "ghs"}, "hash_omit_default": True},
+    )
+    ghs_lp: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Shadow protection: below this level the curve is a straight "
+        "line. Capped at the symmetry point.",
+        json_schema_extra={"hash_precision": 5, "ui_section": "advanced",
+                           "ui_when": {"method": "ghs"}, "hash_omit_default": True},
+    )
+    ghs_hp: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="Highlight protection: above this level the curve is a "
+        "straight line, which keeps bright cores from blowing out.",
+        json_schema_extra={"hash_precision": 4, "ui_section": "advanced",
+                           "ui_when": {"method": "ghs"}, "hash_omit_default": True},
+    )
+
 
 @register("stretch")
 class StretchNode(Node[StretchParams]):
@@ -257,6 +316,10 @@ class StretchNode(Node[StretchParams]):
         save_stem = out_image.with_suffix("").name
 
         ctx.progress(0.1, f"stretch: applying {params.method}")
+        if params.method == "ghs":
+            _run_ghs(src, out_image, params, ctx)
+            ctx.progress(1.0, f"stretch: wrote {out_image.name}")
+            return {"image": image_ref(out_image, display_ready=True)}
         if params.method == "auto":
             data = fits.getdata(src)
             black, mid, info = auto_mtf(
@@ -303,6 +366,28 @@ class StretchNode(Node[StretchParams]):
             saturate_fits(out_image, params.saturation)
         ctx.progress(1.0, f"stretch: wrote {out_image.name}")
         return {"image": image_ref(out_image, display_ready=True)}
+
+
+def _run_ghs(src: Path, out_image: Path, params: StretchParams, ctx: RunContext) -> None:
+    """GHS in numpy (server/finish_math.py matches Siril's `ght` to 1e-6).
+
+    Not through Siril because auto mode searches for D, which needs the curve
+    here anyway, and one implementation is easier to keep honest than two.
+    """
+    with fits.open(src, memmap=False) as hdul:
+        data, header = hdul[0].data.astype(np.float32), hdul[0].header.copy()
+    if params.ghs_auto:
+        bp, sp, strength = fm.ghs_auto(data, params.target_bg, params.auto_object,
+                                       params.ghs_b, params.ghs_lp, params.ghs_hp)
+    else:
+        bp, sp, strength = 0.0, params.ghs_sp, params.ghs_strength
+    ctx.progress(0.4, f"stretch: ghs black {bp:.5f} D={strength:.3f} b={params.ghs_b:g} "
+                      f"SP={sp:.5f} LP={params.ghs_lp:g} HP={params.ghs_hp:g}")
+    out = fm.ghs(fm.black_point(data, bp), strength, params.ghs_b, sp, params.ghs_lp,
+                 params.ghs_hp)
+    out = fm.saturate(out, params.saturation)
+    header["HISTORY"] = f"ghs BP={bp:.6f} D={strength:.4f} B={params.ghs_b:g} SP={sp:.6f}"
+    fits.PrimaryHDU(out.astype(np.float32), header=header).writeto(out_image, overwrite=True)
 
 
 def saturate_fits(path: Path, amount: float) -> None:

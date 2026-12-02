@@ -135,13 +135,14 @@ export const CONTROLS: ControlDef[] = [
   {
     kind: 'slider', id: 'brightness', tab: 'light', label: 'Brightness', icon: 'sun',
     hint: 'How bright the picture comes out.', min: 0, max: 100, live: true,
-    show: (c) => has(c.project, 'stretch') && ['autostretch', 'auto'].includes(stretchMethod(c)),
+    show: (c) => has(c.project, 'stretch') && ['autostretch', 'auto', 'ghs'].includes(stretchMethod(c)),
+    // 'auto' and 'ghs' both place the nebula at auto_object.
     read: (c) =>
-      stretchMethod(c) === 'auto'
+      stretchMethod(c) !== 'autostretch'
         ? 100 * unlerp(0.15, 0.7, num(c, 'stretch', 'auto_object', 0.4))
         : 100 * Math.sqrt(clamp(unlerp(0.01, 0.35, num(c, 'stretch', 'target_bg', 0.25)), 0, 1)),
     write: (c, v) =>
-      stretchMethod(c) === 'auto'
+      stretchMethod(c) !== 'autostretch'
         ? set(c, 'stretch', { auto_object: round(lerp(0.15, 0.7, v / 100)) })
         : set(c, 'stretch', { target_bg: round(lerp(0.01, 0.35, (v / 100) ** 2)) }),
   },

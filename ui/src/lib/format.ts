@@ -15,6 +15,7 @@ const TEMPLATE_DISPLAY_NAMES: Record<string, string> = {
   calibrate_register_stack: 'Calibrate · Register · Stack',
   stack_per_night: 'Stack Each Night · Combine',
   stack_per_night_duo: 'Duo-Band: Split Ha · OIII, Stack Each Night',
+  stack_per_night_duo_starless: 'Duo-Band: Stack Each Night, Starless Finish',
   hoo_dwarf3_dualband: 'HOO Recombine',
   hoo_recombine: 'HOO Recombine',
   hso_recombine: 'HSO Recombine'
@@ -37,6 +38,7 @@ const TEMPLATE_SHORT_NAMES: Record<string, string> = {
   calibrate_register_stack_narrowband: 'Single stack, narrowband',
   stack_per_night: 'Stacked per night',
   stack_per_night_duo: 'Duo-band, per night',
+  stack_per_night_duo_starless: 'Duo-band, starless finish',
   stack_mixed: 'Broadband + duo-band',
   hoo_dwarf3_dualband: 'HOO',
   hoo_recombine: 'HOO',

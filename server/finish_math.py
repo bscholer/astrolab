@@ -286,3 +286,248 @@ def split_stars(data: np.ndarray, size: float = 1.0) -> tuple[np.ndarray, np.nda
     if data.ndim != 3:
         return starless[0], stars[0]
     return starless, stars
+
+
+# ---- generalised hyperbolic stretch (GHS) ------------------------------------
+
+
+def _ghs_base(u: np.ndarray, d: float, b: float) -> tuple[np.ndarray, np.ndarray]:
+    """The GHS family's base curve and its slope, for u >= 0 away from SP.
+
+    `d` is the real stretch factor (exp(D) - 1 for Siril's D); `b` picks the
+    family: 0 exponential, above 0 hyperbolic (higher concentrates the
+    contrast closer to SP). Siril's `ght` takes b in [0, 15] only, and these
+    match its output to 1e-6 there (checked on a ramp against Siril 1.4.5).
+    """
+    if b <= 0.0:
+        e = np.exp(-d * u)
+        return 1.0 - e, d * e
+    base = 1.0 + b * d * u
+    return 1.0 - base ** (-1.0 / b), d * base ** (-1.0 / b - 1.0)
+
+
+def ghs_curve(
+    x: np.ndarray, stretch: float, b: float = 0.0, sp: float = 0.0, lp: float = 0.0,
+    hp: float = 1.0,
+) -> np.ndarray:
+    """GHS as Siril's `ght -independent` defines it, on values in [0, 1].
+
+    `stretch` is Siril's D (0-10; the curve's real factor is exp(D) - 1), `b`
+    the local intensity, `sp` the symmetry point where the stretch is
+    steepest, and below `lp` / above `hp` the curve goes on as a straight
+    line, which keeps shadow and highlight detail. 0 maps to 0 and 1 to 1.
+    """
+    d = float(np.expm1(stretch))
+    x = np.clip(np.asarray(x, dtype=np.float64), 0.0, 1.0)
+    if d <= 1e-9:
+        return x.astype(np.float32)
+    sp = float(np.clip(sp, 0.0, 1.0))
+    lp = float(np.clip(lp, 0.0, sp))
+    hp = float(np.clip(hp, sp, 1.0))
+    t_lp, s_lp = _ghs_base(np.float64(sp - lp), d, b)
+    t_hp, s_hp = _ghs_base(np.float64(hp - sp), d, b)
+
+    def f(v: np.ndarray) -> np.ndarray:
+        out = np.empty_like(v)
+        lo = v < lp
+        mid_lo = (v >= lp) & (v < sp)
+        mid_hi = (v >= sp) & (v <= hp)
+        hi = v > hp
+        out[lo] = -t_lp + s_lp * (v[lo] - lp)
+        out[mid_lo] = -_ghs_base(sp - v[mid_lo], d, b)[0]
+        out[mid_hi] = _ghs_base(v[mid_hi] - sp, d, b)[0]
+        out[hi] = t_hp + s_hp * (v[hi] - hp)
+        return out
+
+    ends = f(np.array([0.0, 1.0]))
+    span = max(float(ends[1] - ends[0]), 1e-12)
+    return np.clip((f(x) - ends[0]) / span, 0.0, 1.0).astype(np.float32)
+
+
+GHS_LUT_SIZE = 1 << 16
+
+
+def ghs(
+    data: np.ndarray, stretch: float, b: float = 0.0, sp: float = 0.0, lp: float = 0.0,
+    hp: float = 1.0,
+) -> np.ndarray:
+    """GHS on an image, the same curve on every channel (Siril's -independent).
+
+    Through a 64k-entry table: the curve is smooth and the table is far
+    cheaper than the powers on 12 million pixels.
+    """
+    grid = np.linspace(0.0, 1.0, GHS_LUT_SIZE)
+    lut = ghs_curve(grid, stretch, b, sp, lp, hp)
+    x = np.clip(np.nan_to_num(data.astype(np.float32)), 0.0, 1.0)
+    return np.interp(x, grid, lut).astype(np.float32)
+
+
+def sky_level(data: np.ndarray) -> tuple[float, float]:
+    """Median and normalised MAD of the luminance's lit pixels (zero is no data)."""
+    return _stats(_luma(data).astype(np.float32))
+
+
+def extended_signal(data: np.ndarray, block: int = 8, pct: float = 99.5) -> float:
+    """Bright extended light (nebula, galaxy) with the stars erased: a high
+    percentile of the luminance's block medians. Same measure as stretch's
+    `auto` method."""
+    lum = np.nan_to_num(_luma(data).astype(np.float32))
+    h, w = (lum.shape[0] // block) * block, (lum.shape[1] // block) * block
+    if h == 0 or w == 0:
+        return float(np.percentile(lum, pct))
+    blocks = lum[:h, :w].reshape(h // block, block, w // block, block).swapaxes(1, 2)
+    meds = np.median(blocks.reshape(h // block, w // block, -1), axis=2)
+    lit = meds[meds > 0]
+    return float(np.percentile(lit if lit.size else meds, pct))
+
+
+def _ghs_at(v: float, stretch: float, b: float, sp: float, lp: float, hp: float) -> float:
+    return float(ghs_curve(np.array([v]), stretch, b, sp, lp, hp)[0])
+
+
+def _bisect(fn, lo: float, hi: float, target: float, rising: bool, steps: int = 40) -> float:
+    for _ in range(steps):
+        mid = 0.5 * (lo + hi)
+        below = fn(mid) < target
+        if below == rising:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def ghs_auto(
+    data: np.ndarray, target_bg: float, target_object: float, b: float,
+    lp: float = 0.0, hp: float = 1.0, shadows_clip: float = 2.8,
+) -> tuple[float, float, float]:
+    """(black point, symmetry point, D) for one GHS pass, from the image.
+
+    The black point goes `shadows_clip` sigma below the sky, as autostretch
+    does. Then D is solved so the extended signal lands at `target_object`,
+    and the symmetry point slides from the sky toward that signal until the
+    sky lands at `target_bg`: a symmetry point above the sky spends the
+    curve's steepest part on faint nebula rather than on sky noise. If the
+    sky is already darker than the target with the symmetry point on it
+    (a bright target), it stays there. SP is in the black-pointed units.
+
+    Measured on a faint IC 1805 panel (signal 1.6 sigma above the sky) with
+    b = 6: SP 60% of the way up, D 7.2, sky 0.12 and nebula 0.40.
+    """
+    sky, noise = sky_level(data)
+    if sky <= 0.0:
+        return 0.0, 0.0, 0.0
+    bp = max(0.0, sky - shadows_clip * noise)
+    scale = max(1.0 - bp, 1e-6)
+    s = (sky - bp) / scale
+    sig = (extended_signal(data) - bp) / scale
+    if sig <= s * 1.0001:
+        sig = s + max(noise / scale, 1e-6)
+
+    def d_for(sp: float) -> float:
+        if _ghs_at(sig, 10.0, b, sp, lp, hp) < target_object:
+            return 10.0
+        return _bisect(lambda d: _ghs_at(sig, d, b, sp, lp, hp), 0.0, 10.0, target_object, True)
+
+    def sky_out(frac: float) -> float:
+        sp = s + frac * (sig - s)
+        return _ghs_at(s, d_for(sp), b, sp, lp, hp)
+
+    if sky_out(0.0) <= target_bg:
+        frac = 0.0
+    elif sky_out(1.0) >= target_bg:
+        frac = 1.0
+    else:
+        frac = _bisect(sky_out, 0.0, 1.0, target_bg, rising=False, steps=24)
+    sp = s + frac * (sig - s)
+    return bp, sp, d_for(sp)
+
+
+def black_point(data: np.ndarray, bp: float) -> np.ndarray:
+    """Clip below `bp` and rescale [bp, 1] to [0, 1]."""
+    if bp <= 0.0:
+        return np.clip(data, 0.0, 1.0).astype(np.float32)
+    return np.clip((data - bp) / max(1.0 - bp, 1e-6), 0.0, 1.0).astype(np.float32)
+
+
+# ---- curves, selective color, star stretch (stretched data) ------------------
+
+
+def curves(data: np.ndarray, black: float = 0.0, contrast: float = 0.0,
+           shadows: float = 0.0, highlights: float = 0.0) -> np.ndarray:
+    """A curves pass: black point, then tone (contrast / shadows / highlights).
+
+    The black point clips the faintest `black` of the range to zero and
+    rescales the rest, on luminance so the color holds.
+    """
+    out = np.clip(data.astype(np.float32), 0.0, 1.0)
+    if black > 0.0:
+        lum = _luma(out)
+        out = _with_luma(out, lum, np.clip((lum - black) / max(1.0 - black, 1e-6), 0.0, 1.0))
+    return tone(out, contrast, highlights, shadows)
+
+
+HUE_BANDS = ("reds", "yellows", "greens", "cyans", "blues", "magentas")
+"""Centred on 0, 60, ... 300 degrees, the same six ranges as Photoshop's
+selective color."""
+
+
+def hue_of(data: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """HSV hue in degrees and chroma (max - min) of a (3, H, W) image."""
+    r, g, b = data[0], data[1], data[2]
+    mx = np.maximum(np.maximum(r, g), b)
+    mn = np.minimum(np.minimum(r, g), b)
+    c = mx - mn
+    safe = np.where(c > 1e-9, c, 1.0)
+    h = np.where(mx == r, ((g - b) / safe) % 6.0,
+                 np.where(mx == g, (b - r) / safe + 2.0, (r - g) / safe + 4.0))
+    return (60.0 * h) % 360.0, c
+
+
+def selective_color(data: np.ndarray, saturation: dict[str, float],
+                    lightness: dict[str, float] | None = None) -> np.ndarray:
+    """Scale saturation (and optionally lightness) by hue band.
+
+    Each band's weight is a raised cosine 60 degrees either side of its
+    centre, so neighbouring bands blend and the weights sum to one: a hue
+    halfway between red and yellow gets the average of the two settings.
+    Unset bands are 1 (unchanged).
+    """
+    if data.ndim != 3 or data.shape[0] != 3:
+        return data
+    img = np.clip(data.astype(np.float32), 0.0, 1.0)
+    hue, chroma = hue_of(img)
+    sat_f = np.zeros_like(hue)
+    lit_f = np.zeros_like(hue)
+    lightness = lightness or {}
+    for i, band in enumerate(HUE_BANDS):
+        dist = np.abs(((hue - 60.0 * i) + 180.0) % 360.0 - 180.0)
+        w = np.where(dist < 60.0, 0.5 * (1.0 + np.cos(np.pi * dist / 60.0)), 0.0)
+        sat_f += w * float(saturation.get(band, 1.0))
+        lit_f += w * float(lightness.get(band, 1.0))
+    # Grey pixels have no hue; they keep their color and brightness.
+    colorful = np.clip(chroma / 0.05, 0.0, 1.0)
+    sat_f = 1.0 + colorful * (sat_f - 1.0)
+    lit_f = 1.0 + colorful * (lit_f - 1.0)
+    lum = img.mean(axis=0, keepdims=True)
+    out = (lum + sat_f[None] * (img - lum)) * lit_f[None]
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def star_stretch(stars: np.ndarray, amount: float, saturation: float = 1.0) -> np.ndarray:
+    """Stretch a linear stars layer: x * 3^a / ((3^a - 1) x + 1), then color.
+
+    The curve of the Star Stretch script (Seti Astro) Naztronomy uses: an
+    MTF whose gain near zero is 3^amount, so the default 5 lifts the faint
+    wings 243 times while cores stay below 1.
+    """
+    k = 3.0 ** float(amount)
+    x = np.clip(np.nan_to_num(stars.astype(np.float32)), 0.0, 1.0)
+    out = (k * x) / ((k - 1.0) * x + 1.0)
+    return saturate(out.astype(np.float32), saturation)
+
+
+def invertible_prestretch(data: np.ndarray, target: float = 0.2) -> float:
+    """MTF midtones that put the sky at `target`, with no black point so it inverts."""
+    sky, _ = sky_level(data)
+    sky = min(max(sky, 1e-6), 0.99)
+    return float(mtf(sky, target))

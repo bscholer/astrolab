@@ -1,0 +1,235 @@
+id: stack_per_night_duo_starless
+version: 1
+description: |
+  Duo-band (H-alpha + OIII) stacking as stack_per_night_duo, finished the
+  way Naztronomy finishes narrowband: the stars come out while the data is
+  still linear, the nebula and the stars are processed apart, and they are
+  screen-blended back together at the end.
+
+  The front half (convert through combine) is stack_per_night_duo's, node
+  for node and param for param, so a project switched between the two
+  reuses its nightly stacks from the cache.
+
+  Naztronomy's steps, and what does each here:
+    1. Crop                    crop
+    2. BlurXterminator         deconvolve (Siril Richardson-Lucy, PSF from the stars)
+    3. StarXterminator         star_split (StarNet on linear data)
+    4. Background Extract      graxpert_bg
+    5. GHS                     stretch, method ghs
+    6. Curves                  curves
+    7. Selective Color Correct selective_color
+    8. NoiseXterminator        graxpert_denoise
+    9. Curves                  curves_finish
+   10. Star Stretch            star_stretch
+   11. Image Blend             starnet_recombine, blend screen
+
+  Where it departs from the list, and why:
+  - Stars come out before deconvolution, and deconvolve sharpens only the
+    starless layer (with the PSF measured on the image with stars). Siril's
+    Richardson-Lucy on whole stars left a dark ring round every bright core,
+    and Star Stretch's 243x gain made the ring show on every star. BlurX can
+    sharpen stars without that; Siril can't.
+  - Noise reduction runs on the linear starless layer, before the HOO color
+    and the stretch. GraXpert's denoiser is made for linear data: on the
+    stretched image it took the pixel noise from 0.122 to only 0.101
+    (IC 1805), where NoiseX would work there.
+  - channel_map (the HOO color) sits after noise reduction, on the starless
+    layer. It needs gradient-free input, and the stars stay out of it: they
+    get their own color in star_stretch.
+  - GHS is automatic: a black point 2.8 sigma below the sky, then D and the
+    symmetry point chosen so the nebula lands at auto_object and the sky at
+    target_bg. b 6, sky 0.1 kept the faint nebula on California and the Veil
+    with less grain than b 2 at sky 0.08.
+  - Star colors on duo-band data are only the H-alpha/OIII ratio, and the
+    cyan OIII stars screened over gold H-alpha came out with green cores. So
+    star_stretch turns the stars' color down and removes green.
+
+  The editor's instant preview doesn't cover this chain (its finishing steps
+  are not ones the preview can redo in numpy), so changes render through
+  the pipeline. The editor's Stars slider is hidden: StarNet has to stay on.
+
+  Inputs the Job must supply, per night:
+    convert@<session>.lights   the night's raw subs
+    calibrate@<session>.dark   matched master darks
+
+nodes:
+  - id: convert
+    per_session: true
+    kind: convert_lights
+    params:
+      basename: light
+      fitseq: false
+
+  - id: calibrate
+    per_session: true
+    kind: calibrate
+    params:
+      input_basename: light
+      fitseq: false
+      cfa: true
+      equalize_cfa: true
+      # The Bayer pattern must stay intact: seqextract_HaOIII reads it.
+      debayer: false
+      cosmetic: true
+    inputs:
+      sequence: convert.sequence
+
+  - id: offset
+    per_session: true
+    kind: seq_offset
+    params:
+      input_basename: pp_light
+      fitseq: false
+      pedestal: 0.01
+    inputs:
+      sequence: calibrate.sequence
+
+  - id: extract
+    per_session: true
+    kind: narrowband_extract
+    params:
+      input_basename: pp_light
+      fitseq: false
+      shared_registration: true
+    inputs:
+      sequence: offset.sequence
+
+  - id: pack
+    per_session: true
+    kind: narrowband_pack
+    inputs:
+      ha: extract.ha
+      oiii: extract.oiii
+
+  - id: combine
+    kind: combine_stacks
+    inputs:
+      images: pack.image
+
+  - id: crop
+    kind: crop
+    # Same as stack_per_night_duo: your framing, stored on the sky; with no
+    # box set it only trims rows and columns with no data.
+    params:
+      enabled: true
+      threshold: 0.001
+      padding: 0
+    inputs:
+      image: combine.image
+
+  - id: star_split
+    kind: starnet_extract
+    # StarNet on linear data: an invertible midtones curve on the way in,
+    # undone on the starless layer on the way out. Not named starnet_extract
+    # so the editor's Stars slider, which turns StarNet off, stays hidden.
+    params:
+      enabled: true
+      linear: true
+    inputs:
+      image: crop.image
+
+  - id: deconvolve
+    kind: deconvolve
+    params:
+      enabled: true
+      iterations: 10
+    inputs:
+      image: star_split.starless
+      psf_source: crop.image
+
+  - id: graxpert_bg
+    kind: graxpert
+    params:
+      enabled: true
+      mode: bg_extract
+      smoothing: 0.0
+      correction: Subtraction
+    inputs:
+      image: deconvolve.image
+
+  - id: graxpert_denoise
+    kind: graxpert
+    params:
+      enabled: true
+      mode: denoise
+      strength: 0.5
+    inputs:
+      image: graxpert_bg.image
+
+  - id: channel_map
+    kind: channel_map
+    params:
+      enabled: true
+    inputs:
+      image: graxpert_denoise.image
+
+  - id: stretch
+    kind: stretch
+    params:
+      method: ghs
+      ghs_auto: true
+      ghs_b: 6.0
+      target_bg: 0.1
+      auto_object: 0.4
+    inputs:
+      image: channel_map.image
+
+  - id: curves
+    kind: curves
+    params:
+      contrast: 0.1
+    inputs:
+      image: stretch.image
+
+  - id: selective_color
+    kind: selective_color
+    # Lift the OIII (cyans, blues) more than the H-alpha gold. 1.4 on the
+    # blues went royal blue on the Veil.
+    params:
+      reds: 1.1
+      yellows: 1.1
+      cyans: 1.25
+      blues: 1.25
+    inputs:
+      image: curves.image
+
+  - id: curves_finish
+    kind: curves
+    # The second Curves pass. Neutral by default; the place for a last
+    # contrast or shadows change on the nebula before the stars go back.
+    inputs:
+      image: selective_color.image
+
+  - id: star_stretch
+    kind: star_stretch
+    params:
+      amount: 5.0
+      saturation: 0.4
+      remove_green: true
+    inputs:
+      image: star_split.stars
+
+  - id: starnet_recombine
+    kind: starnet_recombine
+    # Screen, as in Naztronomy's Image Blend: bright stars over bright nebula
+    # roll off instead of clipping.
+    params:
+      enabled: true
+      blend: screen
+    inputs:
+      starless: curves_finish.image
+      stars: star_stretch.image
+
+  - id: save
+    kind: save_image
+    inputs:
+      image: starnet_recombine.image
+
+outputs:
+  image: save.image
+  stacked: combine.image
+  cropped: crop.image
+  starless: curves_finish.image
+  stars: star_stretch.image
+  stretched: stretch.image
+  recombined: starnet_recombine.image
