@@ -187,3 +187,17 @@ def test_a_black_step_preview_is_noticed():
 
     assert seed.too_dark(png(0))
     assert not seed.too_dark(png(90))
+
+
+def test_a_dropped_base_is_stood_in_by_the_final_picture_made_dark(tmp_path):
+    import io
+
+    from astropy.io import fits
+    from PIL import Image
+
+    png = tmp_path / "final.png"
+    Image.new("RGB", (40, 30), (128, 128, 128)).save(png)
+    with fits.open(io.BytesIO(seed.linearized_fits(str(png)))) as hdul:
+        data = hdul[0].data
+    assert data.shape == (3, 30, 40)
+    assert 0.2 < float(data.mean()) < 0.3
