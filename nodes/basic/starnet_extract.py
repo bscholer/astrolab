@@ -68,6 +68,16 @@ class StarnetExtractParams(BaseModel):
         "`starnet -stretch` does.",
         json_schema_extra={"ui_section": "advanced", "hash_omit_default": True},
     )
+    heal: int = Field(
+        default=0,
+        ge=0,
+        le=20,
+        description="Fill where stars were taken out with the local background, "
+        "widening each star's spot by this many pixels; 0 is off. StarNet leaves "
+        "a faint crescent beside comet-shaped stars, which a deep stretch of the "
+        "starless layer shows. The crescents' light moves to the stars layer.",
+        json_schema_extra={"ui_section": "advanced", "hash_omit_default": True},
+    )
     stride: int = Field(
         default=256,
         ge=64,
@@ -196,6 +206,11 @@ class StarnetExtractNode(Node[StarnetExtractParams]):
                 fm.mtf(starless_data.astype(np.float64), 1.0 - midtones), data.dtype
             )
         fits.PrimaryHDU(data=starless_data, header=header).writeto(starless_out, overwrite=True)
+
+        if params.heal > 0:
+            ctx.progress(0.9, "starnet_extract: healing star spots")
+            starless_data = fm.heal_star_spots(starless_data, data, params.heal).astype(data.dtype)
+            fits.PrimaryHDU(data=starless_data, header=header).writeto(starless_out, overwrite=True)
 
         # Stars layer: original - starless, clipped at 0 (occasional small
         # negatives from rounding shouldn't propagate).

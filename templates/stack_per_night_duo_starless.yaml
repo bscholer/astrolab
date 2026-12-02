@@ -1,5 +1,7 @@
 id: stack_per_night_duo_starless
-version: 1
+version: 2
+# v2: deconvolve off, star spots healed, darker sky and gentler color, after
+# the first renders on the real projects (rings round every star on the Veil).
 description: |
   Duo-band (H-alpha + OIII) stacking as stack_per_night_duo, finished the
   way Naztronomy finishes narrowband: the stars come out while the data is
@@ -12,7 +14,7 @@ description: |
 
   Naztronomy's steps, and what does each here:
     1. Crop                    crop
-    2. BlurXterminator         deconvolve (Siril Richardson-Lucy, PSF from the stars)
+    2. BlurXterminator         deconvolve (Siril Richardson-Lucy; off, see below)
     3. StarXterminator         star_split (StarNet on linear data)
     4. Background Extract      graxpert_bg
     5. GHS                     stretch, method ghs
@@ -24,11 +26,14 @@ description: |
    11. Image Blend             starnet_recombine, blend screen
 
   Where it departs from the list, and why:
-  - Stars come out before deconvolution, and deconvolve sharpens only the
-    starless layer (with the PSF measured on the image with stars). Siril's
-    Richardson-Lucy on whole stars left a dark ring round every bright core,
-    and Star Stretch's 243x gain made the ring show on every star. BlurX can
-    sharpen stars without that; Siril can't.
+  - deconvolve is in the chain but off. Siril's Richardson-Lucy on whole
+    stars left a dark ring round every bright core; on the starless layer it
+    sharpened StarNet's leftover star halos into rings and clumped the noise.
+    Nothing it did to the nebula was worth that. BlurX can; Siril can't.
+  - star_split heals the spots the stars came out of (fills them with the
+    local background plus matching grain). StarNet leaves a faint crescent
+    beside each of this mount's comet-shaped stars, and the GHS stretch of
+    the starless layer showed every one.
   - Noise reduction runs on the linear starless layer, before the HOO color
     and the stretch. GraXpert's denoiser is made for linear data: on the
     stretched image it took the pixel noise from 0.122 to only 0.101
@@ -38,8 +43,8 @@ description: |
     get their own color in star_stretch.
   - GHS is automatic: a black point 2.8 sigma below the sky, then D and the
     symmetry point chosen so the nebula lands at auto_object and the sky at
-    target_bg. b 6, sky 0.1 kept the faint nebula on California and the Veil
-    with less grain than b 2 at sky 0.08.
+    target_bg. Sky 0.05, nebula 0.4: at sky 0.1 the leftover noise showed
+    as grain, and nebula 0.5 pushed IC 1396 to D 9.4 and lost its dust.
   - Star colors on duo-band data are only the H-alpha/OIII ratio, and the
     cyan OIII stars screened over gold H-alpha came out with green cores. So
     star_stretch turns the stars' color down and removes green.
@@ -125,13 +130,15 @@ nodes:
     params:
       enabled: true
       linear: true
+      heal: 5
     inputs:
       image: crop.image
 
   - id: deconvolve
     kind: deconvolve
+    # Off: see the description. Turn on to try it on a target with round stars.
     params:
-      enabled: true
+      enabled: false
       iterations: 10
     inputs:
       image: star_split.starless
@@ -169,7 +176,7 @@ nodes:
       method: ghs
       ghs_auto: true
       ghs_b: 6.0
-      target_bg: 0.1
+      target_bg: 0.05
       auto_object: 0.4
     inputs:
       image: channel_map.image
@@ -177,19 +184,19 @@ nodes:
   - id: curves
     kind: curves
     params:
-      contrast: 0.1
+      contrast: 0.15
     inputs:
       image: stretch.image
 
   - id: selective_color
     kind: selective_color
-    # Lift the OIII (cyans, blues) more than the H-alpha gold. 1.4 on the
-    # blues went royal blue on the Veil.
+    # Lift the OIII (cyans, blues) a little more than the H-alpha gold. 1.25
+    # and up went royal blue on the Veil and California.
     params:
       reds: 1.1
       yellows: 1.1
-      cyans: 1.25
-      blues: 1.25
+      cyans: 1.15
+      blues: 1.15
     inputs:
       image: curves.image
 
@@ -203,8 +210,9 @@ nodes:
   - id: star_stretch
     kind: star_stretch
     params:
-      amount: 5.0
-      saturation: 0.4
+      # 5 (the script's default) made soft grey discs of the faint stars.
+      amount: 4.0
+      saturation: 0.6
       remove_green: true
     inputs:
       image: star_split.stars

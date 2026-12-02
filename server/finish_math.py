@@ -531,3 +531,55 @@ def invertible_prestretch(data: np.ndarray, target: float = 0.2) -> float:
     sky, _ = sky_level(data)
     sky = min(max(sky, 1e-6), 0.99)
     return float(mtf(sky, target))
+
+
+def heal_star_spots(starless: np.ndarray, original: np.ndarray, grow: int,
+                    noise_k: float = 5.0) -> np.ndarray:
+    """Fill where StarNet took out stars with the local background.
+
+    StarNet leaves a faint crescent where it removes a comet-shaped star
+    (this mount's stars are), and a deep GHS stretch of the starless layer
+    lifts every crescent into view. Mask the pixels the stars layer holds
+    (original minus starless above `noise_k` sigma of the starless noise),
+    widen the mask by `grow` px, and fill it with the mean of the unmasked
+    pixels around it, in windows that grow until they find some (a bright
+    star's mask can be wider than the smallest window).
+    """
+    import cv2
+
+    starless = starless.astype(np.float32)
+    _, noise = sky_level(starless)
+    stars_lum = _luma(np.clip(original.astype(np.float32) - starless, 0.0, None))
+    mask = (stars_lum > noise_k * max(noise, 1e-9)).astype(np.uint8)
+    if grow > 0:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1))
+        mask = cv2.dilate(mask, kernel)
+    masked = mask.astype(bool) & (_luma(starless) != 0)
+    if not masked.any():
+        return starless
+    valid = (~mask.astype(bool)).astype(np.float32)
+    out = starless.copy()
+    chans = [out[c] for c in range(out.shape[0])] if out.ndim == 3 else [out]
+    # The fill is a smooth mean; give it the sky's grain back, or every
+    # healed spot shows as a flat disc once stretched. Seeded, so the same
+    # input heals the same way (the cache relies on it).
+    # One grain field for all channels (green and blue are both OIII here,
+    # their noise is shared), scaled by each channel's pixel-to-pixel noise:
+    # the MAD of a 5x5 high-pass, which nebula structure doesn't inflate.
+    grain = np.random.default_rng(0).normal(0.0, 1.0, size=int(masked.sum())).astype(np.float32)
+    for ch in chans:
+        hp = (ch - cv2.blur(ch, (5, 5)))[valid > 0]
+        ch_noise = MAD_NORM * float(np.median(np.abs(hp))) * 1.1 if hp.size else 0.0
+        todo = masked.copy()
+        for size in (31, 91, 271, 811):
+            num = cv2.blur(ch * valid, (size, size))
+            den = cv2.blur(valid, (size, size))
+            ok = todo & (den > 0.05)
+            ch[ok] = num[ok] / den[ok]
+            todo &= ~ok
+            if not todo.any():
+                break
+        if todo.any():
+            ch[todo] = float(np.median(ch[valid > 0])) if (valid > 0).any() else 0.0
+        ch[masked] += grain * ch_noise
+    return out

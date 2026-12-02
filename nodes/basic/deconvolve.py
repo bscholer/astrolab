@@ -21,12 +21,13 @@ gradient descent steps 0.0005 per iteration and did nothing measurable in
 default. The PSF is left asymmetric because this mount's stars are.
 
 It runs on linear data: the PSF only describes the optics where the light
-still adds up linearly. In stack_per_night_duo_starless it sharpens the
-starless layer with the PSF measured on the image the stars came from,
-which is BlurX's "sharpen nonstellar": RL on whole stars rang around every
-bright core (a dark ring that Star Stretch's 243x gain then showed on every
-star). If Siril finds too few stars to build a PSF the node passes the image
-through with a warning rather than failing the render.
+still adds up linearly. Given a starless image and a psf_source it sharpens
+only the nebula, BlurX's "sharpen nonstellar". On this scope's data neither
+way paid off: RL on whole stars rang around every bright core, and on the
+starless layer it turned StarNet's leftover halos into rings, so
+stack_per_night_duo_starless ships with it off. If Siril finds too few stars
+to build a PSF the node passes the image through with a warning rather than
+failing the render.
 """
 
 from __future__ import annotations

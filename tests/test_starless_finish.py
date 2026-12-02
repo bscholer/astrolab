@@ -292,7 +292,29 @@ def test_starless_template_wiring() -> None:
     # StarNet off) for a node with id starnet_extract.
     assert "starnet_extract" not in by_id
     assert by_id["star_split"].params["linear"] is True
+    assert by_id["star_split"].params["heal"] > 0
     assert by_id["deconvolve"].inputs == {"image": "star_split.starless", "psf_source": "crop.image"}
     assert by_id["star_stretch"].inputs["image"] == "star_split.stars"
     assert by_id["starnet_recombine"].params["blend"] == "screen"
     assert by_id["stretch"].params["method"] == "ghs"
+
+
+def test_heal_fills_star_spots_with_background_and_keeps_the_rest() -> None:
+    rng = np.random.default_rng(5)
+    sky = (0.01 + rng.normal(0, 0.0003, (3, 120, 120))).astype(np.float32)
+    starless = sky.copy()
+    starless[:, 58:62, 64:67] += 0.004  # StarNet's leftover crescent
+    original = starless.copy()
+    original[:, 57:63, 57:63] += 0.2  # the star it took out
+    healed = fm.heal_star_spots(starless, original, grow=5)
+    assert abs(float(healed[:, 58:62, 64:67].mean()) - 0.01) < 0.0005
+    far = np.ones((120, 120), bool)
+    far[45:75, 45:75] = False
+    np.testing.assert_array_equal(healed[:, far], starless[:, far])
+    # The fill carries grain, not a flat disc.
+    assert float(healed[0, 57:63, 57:63].std()) > 0.0001
+    np.testing.assert_array_equal(healed, fm.heal_star_spots(starless, original, grow=5))
+
+
+def test_heal_param_leaves_existing_cache_keys_alone() -> None:
+    assert b"heal" not in canonical_json(StarnetExtractParams(linear=True))
