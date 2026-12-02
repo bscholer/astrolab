@@ -339,33 +339,93 @@ def too_dark(png: bytes) -> bool:
         return False
 
 
+def final_png(outputs_json: str | None) -> str | None:
+    try:
+        path = json.loads(outputs_json or "{}")["image"]["path"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return path if path.startswith("/cache/") and os.path.isfile(path) else None
+
+
+def linearized_fits(png_path: str, gamma: float = 2.0) -> bytes | None:
+    """A stand-in for a finishing base the cache dropped: the final picture, made dark again,
+    which the finishing steps stretch back to something close to it."""
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+        from astropy.io import fits  # type: ignore[import-not-found]
+        from PIL import Image  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    img = Image.open(png_path).convert("RGB")
+    img.thumbnail((PREVIEW_EDGE, PREVIEW_EDGE))
+    data = np.transpose((np.asarray(img, dtype=np.float32) / 255) ** gamma, (2, 0, 1))
+    out = io.BytesIO()
+    fits.PrimaryHDU(data).writeto(out)
+    return out.getvalue()
+
+
+def thumb_png(png_path: str, edge: int = 512) -> bytes | None:
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    img = Image.open(png_path).convert("RGB")
+    img.thumbnail((edge, edge))
+    out = io.BytesIO()
+    img.save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
+
 def node_entries(db_path: str) -> list[tuple[str, bytes]]:
     """Cache entries for each kept project's steps, so the pipeline tiles, the crop editor and
     the palette tiles draw in the demo. Most steps carry only their preview as a PNG; the
     crop's input and the finishing base carry a small FITS the editor works from."""
     conn = sqlite3.connect(db_path)
     rows = conn.execute(
-        "select p.id, p.template_json, j.node_hashes_json from projects p "
+        "select p.id, p.template_json, j.node_hashes_json, j.outputs_json from projects p "
         "join project_history h on h.project_id = p.id and h.seq = p.current_seq "
         "join jobs j on j.id = h.job_id"
     ).fetchall()
     fits_ports: dict[str, set[str]] = {}
     stand_in: dict[str, str] = {}
     nodes: dict[str, str] = {}
-    for pid, template_json, hashes_json in rows:
+    synth: list[tuple[str, str, str, bytes]] = []  # (hash, port, kind, data) for dropped steps
+    for pid, template_json, hashes_json, outputs_json in rows:
         hashes = json.loads(hashes_json or "{}")
+        final = final_png(outputs_json)
+        gone = {
+            h
+            for name, h in hashes.items()
+            if "@" not in name and h and not os.path.isfile(f"/cache/{h}/_outputs.json")
+        }
+        done_here: set[str] = set()
+        base = finishing_base(conn, pid)
+        crop = crop_source(template_json)
+        crop_hash = hashes.get(crop[0]) if crop else None
+        wanted = [(base[0], base[1])] if base else []
+        wanted += [(crop_hash, crop[1])] if crop and crop_hash else []
+        crop_drawn = hashes.get("crop") and hashes["crop"] not in gone
+        for h, port in wanted:
+            if h in gone and final and not (h == crop_hash and crop_drawn):
+                data = linearized_fits(final)
+                if data:
+                    synth.append((h, port, "fits", data))
+                    done_here.add(h)
+        thumb = thumb_png(final) if final else None
+        for h in gone - done_here:
+            if thumb:
+                synth += [(h, port, "png", thumb) for port in ("image", "starless", "stars")]
+                done_here.add(h)
         for name, h in hashes.items():
             if "@" not in name and h:
                 nodes[h] = name
-        base = finishing_base(conn, pid)
-        if base:
+        if base and base[0] not in gone:
             fits_ports.setdefault(base[0], set()).add(base[1])
-        crop = crop_source(template_json)
-        if crop and hashes.get(crop[0]):
-            src = hashes[crop[0]]
-            if not os.path.isfile(f"/cache/{src}/_outputs.json") and hashes.get("crop"):
-                stand_in[src] = hashes["crop"]
-            fits_ports.setdefault(src, set()).add(crop[1])
+        if crop and crop_hash:
+            if crop_hash in gone and hashes.get("crop") and hashes["crop"] not in gone:
+                stand_in[crop_hash] = hashes["crop"]
+            if crop_hash not in done_here:
+                fits_ports.setdefault(crop_hash, set()).add(crop[1])
     conn.close()
 
     jobs: list[tuple[str, str, dict, str]] = []
@@ -390,6 +450,8 @@ def node_entries(db_path: str) -> list[tuple[str, bytes]]:
 
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         done = list(pool.map(work, jobs))
+    for h, port, kind, data in synth:
+        done.append(((h, port, {"path": "", "type": "image/png"}, h), data, kind))
     files: list[tuple[str, bytes]] = []
     manifests: dict[str, dict] = {}
     for n, ((h, port, spec, _), data, kind) in enumerate(done):
