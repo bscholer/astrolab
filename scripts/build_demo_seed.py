@@ -377,6 +377,12 @@ def thumb_png(png_path: str, edge: int = 512) -> bytes | None:
     return out.getvalue()
 
 
+def shown_step(name: str) -> bool:
+    """The steps the pipeline view draws a tile for: all but the per-night copies of the early
+    steps. The per-night stacks (stack@54) have tiles too."""
+    return "@" not in name or name.split("@")[0] == "stack"
+
+
 def node_entries(db_path: str) -> list[tuple[str, bytes]]:
     """Cache entries for each kept project's steps, so the pipeline tiles, the crop editor and
     the palette tiles draw in the demo. Most steps carry only their preview as a PNG; the
@@ -397,7 +403,7 @@ def node_entries(db_path: str) -> list[tuple[str, bytes]]:
         gone = {
             h
             for name, h in hashes.items()
-            if "@" not in name and h and not os.path.isfile(f"/cache/{h}/_outputs.json")
+            if shown_step(name) and h and not os.path.isfile(f"/cache/{h}/_outputs.json")
         }
         done_here: set[str] = set()
         base = finishing_base(conn, pid)
@@ -418,7 +424,7 @@ def node_entries(db_path: str) -> list[tuple[str, bytes]]:
                 synth += [(h, port, "png", thumb) for port in STEP_PORTS]
                 done_here.add(h)
         for name, h in hashes.items():
-            if "@" not in name and h:
+            if shown_step(name) and h:
                 nodes[h] = name
         if base and base[0] not in gone:
             fits_ports.setdefault(base[0], set()).add(base[1])
@@ -458,6 +464,9 @@ def node_entries(db_path: str) -> list[tuple[str, bytes]]:
     for (h, port, spec, _), data, kind in done:
         if not data:
             continue
+        kept = manifests.get(h, {}).get(port)
+        if kept and kept["path"].endswith(".fits") and kind == "png":
+            continue  # two projects share this step, and one of them needs the FITS
         name = f"{port}.{'fits' if kind == 'fits' else 'png'}"  # the app finds files by port name
         manifests.setdefault(h, {})[port] = {
             **spec,
