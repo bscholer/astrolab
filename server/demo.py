@@ -8,9 +8,12 @@ network stay off too. See tests/test_demo.py, which walks every route.
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import re
+from pathlib import Path
 
 from fastapi import HTTPException
 from fastapi.responses import FileResponse
@@ -83,3 +86,23 @@ DEMO_WEATHER = {
     "warn": False,
     "reason": None,
 }
+
+
+def look(path: Path, overrides: dict, max_edge: int) -> bytes:
+    """A stand-in style tile for a project whose finishing steps cannot be previewed: its
+    final picture with a color shift taken from the overrides, so each tile differs."""
+    import numpy as np
+    from PIL import Image, ImageEnhance
+
+    digest = hashlib.sha256(json.dumps(overrides, sort_keys=True, default=str).encode()).digest()
+    shift = (digest[0] / 255 - 0.5) * 60
+    img = Image.open(path).convert("RGB")
+    img.thumbnail((max_edge, max_edge))
+    hsv = np.asarray(img.convert("HSV")).copy()
+    hsv[..., 0] = (hsv[..., 0].astype(np.int16) + int(shift / 360 * 255)) % 256
+    out = Image.fromarray(hsv, "HSV").convert("RGB")
+    out = ImageEnhance.Color(out).enhance(0.8 + 0.5 * digest[1] / 255)
+    out = ImageEnhance.Contrast(out).enhance(0.92 + 0.2 * digest[2] / 255)
+    buf = io.BytesIO()
+    out.save(buf, "JPEG", quality=84)
+    return buf.getvalue()

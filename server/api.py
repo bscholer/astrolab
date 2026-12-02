@@ -103,7 +103,7 @@ from server.catalog.sky_match import (
 )
 from server.catalog.triage import live_rescue_share
 from server.curator import Curator, purged_names
-from server.demo import DEMO_WEATHER, ReadOnlyDemoMiddleware, is_demo, showcase
+from server.demo import DEMO_WEATHER, ReadOnlyDemoMiddleware, is_demo, look, showcase
 from server.endpoints import (
     StatusHint,
     ToolAnnotations,
@@ -2851,6 +2851,16 @@ def _preview_base(project) -> tuple[Path, str]:
     raise quick_preview.NoBase("no version has been rendered far enough yet")
 
 
+def _final_image(project) -> Path | None:
+    """The newest version's finished picture, when it is still in the cache."""
+    for entry in sorted(project.history, key=lambda h: h.seq, reverse=True):
+        record = job_manager.get(entry.job_id)
+        ref = (record.outputs or {}).get("image") if record else None
+        if ref is not None and Path(ref.path).is_file():
+            return Path(ref.path)
+    return None
+
+
 @app.post(
     "/api/projects/{project_id}/quick-preview",
     response_class=Response,
@@ -2872,7 +2882,10 @@ def quick_preview_image(project_id: str, req: QuickPreviewRequest) -> Response:
             path, node_hash, project.template, req.overrides, req.max_edge, req.region
         )
     except quick_preview.NoBase as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        final = _final_image(project) if is_demo() else None
+        if final is None:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        jpeg = look(final, req.overrides, req.max_edge)
     except ValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return Response(jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})

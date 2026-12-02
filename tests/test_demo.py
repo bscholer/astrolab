@@ -79,3 +79,18 @@ def test_the_scope_page_shows_the_seed_pictures_without_a_scope(guarded, tmp_pat
     assert guarded.get("/api/scope/weather").json()["warn"] is False
     (shots / "wide.jpg").unlink()
     assert guarded.get("/api/scope/frame?camera=wide").status_code == 404
+
+
+def test_a_style_tile_for_an_unpreviewable_project_differs_by_overrides(tmp_path):
+    import io
+
+    from PIL import Image
+
+    from server.demo import look
+
+    png = tmp_path / "final.png"
+    Image.new("RGB", (300, 200), (180, 90, 60)).save(png)
+    a = look(png, {"channel_map": {"palette": "hoo"}}, 120)
+    b = look(png, {"channel_map": {"palette": "sho"}}, 120)
+    assert a != b
+    assert max(Image.open(io.BytesIO(a)).size) == 120

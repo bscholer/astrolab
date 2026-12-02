@@ -249,6 +249,7 @@ FINISH_KINDS = {
     "starnet_extract", "starnet_replace", "starnet_recombine", "save_image",
 }  # fmt: skip
 PREVIEW_EDGE = 1024
+STEP_PORTS = ("image", "starless", "stars", "ha", "oiii", "sii", "r", "g", "b", "l")
 WCS_KEYS = {
     "CTYPE1", "CTYPE2", "CRVAL1", "CRVAL2", "CUNIT1", "CUNIT2", "EQUINOX", "RADESYS",
     "LONPOLE", "LATPOLE", "PC1_1", "PC1_2", "PC2_1", "PC2_2", "CROTA1", "CROTA2",
@@ -414,7 +415,7 @@ def node_entries(db_path: str) -> list[tuple[str, bytes]]:
         thumb = thumb_png(final) if final else None
         for h in gone - done_here:
             if thumb:
-                synth += [(h, port, "png", thumb) for port in ("image", "starless", "stars")]
+                synth += [(h, port, "png", thumb) for port in STEP_PORTS]
                 done_here.add(h)
         for name, h in hashes.items():
             if "@" not in name and h:
@@ -454,10 +455,10 @@ def node_entries(db_path: str) -> list[tuple[str, bytes]]:
         done.append(((h, port, {"path": "", "type": "image/png"}, h), data, kind))
     files: list[tuple[str, bytes]] = []
     manifests: dict[str, dict] = {}
-    for n, ((h, port, spec, _), data, kind) in enumerate(done):
+    for (h, port, spec, _), data, kind in done:
         if not data:
             continue
-        name = f"seed_{n}.{'fits' if kind == 'fits' else 'png'}"
+        name = f"{port}.{'fits' if kind == 'fits' else 'png'}"  # the app finds files by port name
         manifests.setdefault(h, {})[port] = {
             **spec,
             "path": name,
