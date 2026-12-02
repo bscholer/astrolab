@@ -379,8 +379,8 @@ def thumb_png(png_path: str, edge: int = 512) -> bytes | None:
 
 def shown_step(name: str) -> bool:
     """The steps the pipeline view draws a tile for: all but the per-night copies of the early
-    steps. The per-night stacks (stack@54) have tiles too."""
-    return "@" not in name or name.split("@")[0] == "stack"
+    steps. The per-night stacks and channel splits (stack@54, extract@19) have tiles too."""
+    return "@" not in name or name.split("@")[0].startswith(("stack", "extract", "pack"))
 
 
 def node_entries(db_path: str) -> list[tuple[str, bytes]]:
@@ -419,7 +419,7 @@ def node_entries(db_path: str) -> list[tuple[str, bytes]]:
                     synth.append((h, port, "fits", data))
                     done_here.add(h)
         thumb = thumb_png(final) if final else None
-        for h in gone - done_here:
+        for h in gone - done_here - {crop_hash if crop_drawn else None}:
             if thumb:
                 synth += [(h, port, "png", thumb) for port in STEP_PORTS]
                 done_here.add(h)
