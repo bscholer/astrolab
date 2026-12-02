@@ -173,3 +173,17 @@ def test_the_made_up_sky_map_follows_the_horizon():
     kinds = {verdict(c) for c in cells.values()}
     assert kinds == {"clear", "blocked", "unknown"}
     assert verdict(cells["80/180"]) == "clear"
+
+
+def test_a_black_step_preview_is_noticed():
+    import io
+
+    from PIL import Image
+
+    def png(value):
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), (value, value, value)).save(buf, "PNG")
+        return buf.getvalue()
+
+    assert seed.too_dark(png(0))
+    assert not seed.too_dark(png(90))
