@@ -135,3 +135,25 @@ def test_projects_without_a_finished_image_are_left_out(tmp_path, monkeypatch):
     out, info = seed.build(str(real), ["C 20"], [])
     assert info["projects"] == 1
     assert [r[0] for r in sqlite3.connect(out).execute("select id from projects")] == ["p1"]
+
+
+def test_the_small_base_keeps_no_site_and_fits_the_preview_size(tmp_path):
+    import numpy as np
+    from astropy.io import fits
+
+    src = tmp_path / "base.fits"
+    header = fits.Header({"EXPTIME": 30.0, "SITELAT": 44.0153, "OBSERVER": "someone"})
+    fits.PrimaryHDU(np.random.rand(3, 2000, 3000).astype("float32"), header).writeto(src)
+    out = tmp_path / "small.fits"
+    out.write_bytes(seed.small_fits(str(src)))
+    with fits.open(out) as hdul:
+        assert max(hdul[0].data.shape[1:]) <= seed.PREVIEW_EDGE
+        assert hdul[0].data.shape[0] == 3
+        assert hdul[0].header["EXPTIME"] == 30.0
+        assert "SITELAT" not in hdul[0].header and "OBSERVER" not in hdul[0].header
+
+
+def test_the_seed_has_a_drawn_panorama(tmp_path):
+    files = dict(seed.pano_files())
+    jpeg = files[f"data/pano/{seed.DEMO_PANO_SCAN}/pano.jpg"]
+    assert jpeg[:2] == b"\xff\xd8"
