@@ -317,17 +317,6 @@ def preview_bases(db_path: str) -> list[tuple[str, bytes]]:
     return files
 
 
-def tree_files(root: str, prefix: str) -> list[tuple[str, bytes]]:
-    """Every file under `root`, as seed paths under `prefix`."""
-    out: list[tuple[str, bytes]] = []
-    for here, _, names in os.walk(root):
-        for n in sorted(names):
-            p = os.path.join(here, n)
-            with open(p, "rb") as f:
-                out.append((f"{prefix}/{os.path.relpath(p, root)}", f.read()))
-    return out
-
-
 def fake_pano_jpeg(horizon: dict, width: int = 2880) -> bytes | None:
     """A drawn night panorama of the made-up yard, equirectangular, 90 to -30 degrees."""
     try:
@@ -414,7 +403,6 @@ def main() -> int:
     ap.add_argument("--db", default="/data/astrolab.sqlite")
     ap.add_argument("--target-images", default="/data/target_images")
     ap.add_argument("--max-image-mb", type=int, default=60)
-    ap.add_argument("--home", default="/data", help="folder holding sky_thumbs and sky_hips")
     args = ap.parse_args()
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
     extra = [t.strip() for t in args.also_projects.split(",") if t.strip()]
@@ -473,9 +461,6 @@ def main() -> int:
                 scan(p, data)
                 pending.append((f"data/target_images/{fn}", data))
     extra_files = [*pano_files(), *preview_bases(db_path)]
-    for sub in ("sky_thumbs", "sky_hips"):
-        if os.path.isdir(os.path.join(args.home, sub)):
-            extra_files += tree_files(os.path.join(args.home, sub), f"data/{sub}")
     for name, data in extra_files:
         scan(name, data)
         pending.append((name, data))
