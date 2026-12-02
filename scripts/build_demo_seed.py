@@ -66,6 +66,21 @@ def delete_not_in(conn, table: str, col: str, keep: list) -> None:
     conn.execute(f'delete from "{table}" where "{col}" not in (select v from _keep)')
 
 
+def has_finished_image(conn: sqlite3.Connection, project_id: str) -> bool:
+    """Whether the project's current version has a finished picture on disk."""
+    row = conn.execute(
+        "select j.outputs_json from projects p "
+        "join project_history h on h.project_id = p.id and h.seq = p.current_seq "
+        "join jobs j on j.id = h.job_id where p.id = ?",
+        (project_id,),
+    ).fetchone()
+    try:
+        path = json.loads(row[0] or "{}").get("image", {}).get("path") if row else None
+    except ValueError:
+        return False
+    return bool(path) and path.startswith("/cache/") and os.path.isfile(path)
+
+
 def build(src_path: str, targets: list[str], extra_projects: list[str]) -> tuple[str, dict]:
     src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
     real_site = {
@@ -103,6 +118,7 @@ def build(src_path: str, targets: list[str], extra_projects: list[str]) -> tuple
     else:
         target_ids = pick(dst, "select id from targets")
         project_ids = [pid for pid, _ in projects]
+    project_ids = [pid for pid in project_ids if has_finished_image(dst, pid)]
     session_ids = pick(
         dst, f"select id from sessions where target_id in ({q(len(target_ids))})", target_ids
     )
@@ -212,6 +228,20 @@ def pano_files() -> list[tuple[str, bytes]]:
     ]
 
 
+def cache_markers(image_path: str) -> list[tuple[str, bytes]]:
+    """The files that make a cache entry count as committed (see server/cache.py)."""
+    entry = os.path.dirname(image_path)
+    display_ready = False
+    try:
+        with open(os.path.join(entry, "_outputs.json")) as f:
+            display_ready = bool(json.load(f)["image"]["display_ready"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    manifest = {"image": {"path": "image.png", "type": "image/png", "display_ready": display_ready}}
+    root = entry.lstrip("/")
+    return [(f"{root}/_done", b""), (f"{root}/_outputs.json", json.dumps(manifest).encode())]
+
+
 def reencode(path: str) -> bytes:
     """The PNG without its metadata chunks. Falls back to the raw bytes if Pillow is missing."""
     try:
@@ -299,6 +329,7 @@ def main() -> int:
         data = reencode(path)
         scan(path, data)
         pending.append((path.lstrip("/"), data))
+        pending.extend(cache_markers(path))
         total += len(data)
         log(f"   image {len(data) / 1048576:6.1f} MB  {path[:20]}...")
     ti_dir = args.target_images
