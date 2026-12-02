@@ -449,8 +449,12 @@ def node_entries(db_path: str) -> list[tuple[str, bytes]]:
                 return job, None, "fits"
         return job, fetch_preview(source, port), "png"
 
+    done = []
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        done = list(pool.map(work, jobs))
+        for i, result in enumerate(pool.map(work, jobs), 1):
+            done.append(result)
+            if i % 20 == 0:
+                log(f"   step previews {i}/{len(jobs)}")  # also keeps the exec stream busy
     for h, port, kind, data in synth:
         done.append(((h, port, {"path": "", "type": "image/png"}, h), data, kind))
     files: list[tuple[str, bytes]] = []
