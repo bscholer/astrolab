@@ -95,3 +95,65 @@ def test_no_targets_keeps_the_whole_library(tmp_path):
     out, _ = seed.build(str(_real_db(tmp_path)), [], [])
     names = sorted(r[0] for r in sqlite3.connect(out).execute("select name from targets"))
     assert names == ["C 20", "M 99"]
+
+
+def test_cache_markers_commit_the_entry(tmp_path):
+    entry = tmp_path / "abc"
+    entry.mkdir()
+    (entry / "_outputs.json").write_text(
+        '{"image": {"path": "image.png", "type": "image/png", "display_ready": true}}'
+    )
+    files = dict(seed.cache_markers(str(entry / "image.png")))
+    root = str(entry).lstrip("/")
+    assert files[f"{root}/_done"] == b""
+    assert json.loads(files[f"{root}/_outputs.json"])["image"]["display_ready"] is True
+
+
+def test_projects_without_a_finished_image_are_left_out(tmp_path, monkeypatch):
+    real = _real_db(tmp_path)
+    monkeypatch.setattr(seed.os.path, "isfile", lambda p: p == "/cache/shown.png")
+    with open_db(real) as conn:
+        for pid, name, out in (("p1", "C 20", "/cache/shown.png"), ("p2", "C 20 (2 sessions)", "")):
+            outputs = json.dumps({"image": {"path": out}} if out else {})
+            conn.execute(
+                "insert into jobs(id,status,template_id,template_version,template_json,job_json,"
+                "submitted_at,outputs_json) values (?,?,?,?,?,?,?,?)",
+                (f"j-{pid}", "completed", "t", 1, "{}", "{}", "x", outputs),
+            )
+            conn.execute(
+                "insert into projects(id,name,template_id,template_version,template_json,"
+                "base_job_json,current_seq,source_session_ids,created_at,updated_at) "
+                "values (?,?,?,?,?,?,?,?,?,?)",
+                (pid, name, "t", 1, "{}", "{}", 0, "[]", "x", "x"),
+            )
+            conn.execute(
+                "insert into project_history(project_id,seq,job_id,overrides_json,created_at) "
+                "values (?,?,?,?,?)",
+                (pid, 0, f"j-{pid}", "{}", "x"),
+            )
+        conn.commit()
+    out, info = seed.build(str(real), ["C 20"], [])
+    assert info["projects"] == 1
+    assert [r[0] for r in sqlite3.connect(out).execute("select id from projects")] == ["p1"]
+
+
+def test_the_small_base_keeps_no_site_and_fits_the_preview_size(tmp_path):
+    import numpy as np
+    from astropy.io import fits
+
+    src = tmp_path / "base.fits"
+    header = fits.Header({"EXPTIME": 30.0, "SITELAT": 44.0153, "OBSERVER": "someone"})
+    fits.PrimaryHDU(np.random.rand(3, 2000, 3000).astype("float32"), header).writeto(src)
+    out = tmp_path / "small.fits"
+    out.write_bytes(seed.small_fits(str(src)))
+    with fits.open(out) as hdul:
+        assert max(hdul[0].data.shape[1:]) <= seed.PREVIEW_EDGE
+        assert hdul[0].data.shape[0] == 3
+        assert hdul[0].header["EXPTIME"] == 30.0
+        assert "SITELAT" not in hdul[0].header and "OBSERVER" not in hdul[0].header
+
+
+def test_the_seed_has_a_drawn_panorama(tmp_path):
+    files = dict(seed.pano_files())
+    jpeg = files[f"data/pano/{seed.DEMO_PANO_SCAN}/pano.jpg"]
+    assert jpeg[:2] == b"\xff\xd8"

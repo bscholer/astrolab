@@ -66,6 +66,21 @@ def delete_not_in(conn, table: str, col: str, keep: list) -> None:
     conn.execute(f'delete from "{table}" where "{col}" not in (select v from _keep)')
 
 
+def has_finished_image(conn: sqlite3.Connection, project_id: str) -> bool:
+    """Whether the project's current version has a finished picture on disk."""
+    row = conn.execute(
+        "select j.outputs_json from projects p "
+        "join project_history h on h.project_id = p.id and h.seq = p.current_seq "
+        "join jobs j on j.id = h.job_id where p.id = ?",
+        (project_id,),
+    ).fetchone()
+    try:
+        path = json.loads(row[0] or "{}").get("image", {}).get("path") if row else None
+    except ValueError:
+        return False
+    return bool(path) and path.startswith("/cache/") and os.path.isfile(path)
+
+
 def build(src_path: str, targets: list[str], extra_projects: list[str]) -> tuple[str, dict]:
     src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
     real_site = {
@@ -103,6 +118,7 @@ def build(src_path: str, targets: list[str], extra_projects: list[str]) -> tuple
     else:
         target_ids = pick(dst, "select id from targets")
         project_ids = [pid for pid, _ in projects]
+    project_ids = [pid for pid in project_ids if has_finished_image(dst, pid)]
     session_ids = pick(
         dst, f"select id from sessions where target_id in ({q(len(target_ids))})", target_ids
     )
@@ -204,12 +220,145 @@ def fake_horizon() -> dict:
 def pano_files() -> list[tuple[str, bytes]]:
     """A scan folder that /api/scope/horizon reads, with no pictures of a real yard."""
     root = f"data/pano/{DEMO_PANO_SCAN}"
-    result = {"tiles": 0, "used": 0, "compass": True, "alt_top": 90.0}
-    return [
+    horizon = fake_horizon()
+    width = 2880
+    result = {
+        "tiles": 0, "used": 0, "compass": True, "alt_top": 90.0, "alt_bottom": -30.0,
+        "width": width, "height": int(120 * width / 360),
+    }  # fmt: skip
+    files = [
         (f"{root}/manifest.json", json.dumps({"tiles": []}).encode()),
         (f"{root}/pano.json", json.dumps(result).encode()),
-        (f"{root}/horizon.json", json.dumps(fake_horizon()).encode()),
+        (f"{root}/horizon.json", json.dumps(horizon).encode()),
     ]
+    jpeg = fake_pano_jpeg(horizon, width)
+    return files + ([(f"{root}/pano.jpg", jpeg)] if jpeg else [])
+
+
+FINISH_KINDS = {
+    "channel_map", "color_balance", "auto_bp_shift", "stretch",
+    "starnet_extract", "starnet_replace", "starnet_recombine", "save_image",
+}  # fmt: skip
+PREVIEW_EDGE = 1024
+
+
+def finishing_base(conn: sqlite3.Connection, project_id: str) -> tuple[str, str] | None:
+    """(node hash, port) of the image the editor's quick preview starts from."""
+    row = conn.execute(
+        "select p.template_json, j.node_hashes_json from projects p "
+        "join project_history h on h.project_id = p.id and h.seq = p.current_seq "
+        "join jobs j on j.id = h.job_id where p.id = ?",
+        (project_id,),
+    ).fetchone()
+    if not row:
+        return None
+    try:
+        nodes = json.loads(row[0])["nodes"]
+        hashes = json.loads(row[1] or "{}")
+        i = len(nodes)
+        while i > 0 and nodes[i - 1]["kind"] in FINISH_KINDS:
+            i -= 1
+        node_id, port = nodes[i]["inputs"]["image"].split(".", 1)
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return None
+    return (hashes[node_id], port) if hashes.get(node_id) and i > 0 else None
+
+
+def small_fits(path: str) -> bytes | None:
+    """The FITS as a block-mean copy near PREVIEW_EDGE px, with only allow-listed header keys."""
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+        from astropy.io import fits  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    with fits.open(path, memmap=False) as hdul:
+        data = np.nan_to_num(np.asarray(hdul[0].data, dtype=np.float32))
+        keep = {
+            k: hdul[0].header[k]
+            for k in (HEADER_KEYS | {"ROWORDER"}) - {"NAXIS1", "NAXIS2"}
+            if k in hdul[0].header
+        }
+    planes = data if data.ndim == 3 else data[None]
+    f = max(1, math.ceil(max(planes.shape[1:]) / PREVIEW_EDGE))
+    h, w = planes.shape[1] // f * f, planes.shape[2] // f * f
+    small = planes[:, :h, :w].reshape(planes.shape[0], h // f, f, w // f, f).mean(axis=(2, 4))
+    out = io.BytesIO()
+    fits.PrimaryHDU(small.astype(np.float32) if data.ndim == 3 else small[0], fits.Header(keep)
+                    ).writeto(out)  # fmt: skip
+    return out.getvalue()
+
+
+def preview_bases(db_path: str) -> list[tuple[str, bytes]]:
+    """Cache entries the editor's quick preview reads, so the palette tiles render in the demo."""
+    conn = sqlite3.connect(db_path)
+    files: list[tuple[str, bytes]] = []
+    for (pid,) in conn.execute("select id from projects").fetchall():
+        base = finishing_base(conn, pid)
+        if base is None:
+            continue
+        node_hash, port = base
+        entry = f"/cache/{node_hash}"
+        try:
+            with open(f"{entry}/_outputs.json") as f:
+                spec = json.load(f)[port]
+            data = small_fits(os.path.join(entry, spec["path"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if data is None:
+            continue
+        manifest = {port: {**spec, "path": "base.fits"}}
+        root = entry.lstrip("/")
+        files += [
+            (f"{root}/_done", b""),
+            (f"{root}/_outputs.json", json.dumps(manifest).encode()),
+            (f"{root}/base.fits", data),
+        ]
+    conn.close()
+    return files
+
+
+def fake_pano_jpeg(horizon: dict, width: int = 2880) -> bytes | None:
+    """A drawn night panorama of the made-up yard, equirectangular, 90 to -30 degrees."""
+    try:
+        import random
+
+        from PIL import Image, ImageDraw  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    ppd = width / 360
+    height = int(120 * ppd)
+    img = Image.new("RGB", (width, height))
+    draw = ImageDraw.Draw(img)
+    for y in range(height):
+        t = y / (90 * ppd)
+        c = (int(6 + 30 * t**2), int(10 + 38 * t**2), int(26 + 52 * t**1.5))
+        draw.line([(0, y), (width, y)], fill=c if t <= 1 else (6, 7, 10))
+    rng = random.Random(7)
+    for _ in range(900):
+        x, y = rng.randrange(width), rng.randrange(int(80 * ppd))
+        v = rng.randrange(120, 255)
+        draw.point((x, y), fill=(v, v, v))
+    for x in range(width):
+        alt = horizon["alt"][int(x / ppd) % 360]
+        top = int((90 - alt) * ppd)
+        draw.line([(x, top), (x, height)], fill=(8, 9, 11))
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=85)
+    return out.getvalue()
+
+
+def cache_markers(image_path: str) -> list[tuple[str, bytes]]:
+    """The files that make a cache entry count as committed (see server/cache.py)."""
+    entry = os.path.dirname(image_path)
+    display_ready = False
+    try:
+        with open(os.path.join(entry, "_outputs.json")) as f:
+            display_ready = bool(json.load(f)["image"]["display_ready"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    manifest = {"image": {"path": "image.png", "type": "image/png", "display_ready": display_ready}}
+    root = entry.lstrip("/")
+    return [(f"{root}/_done", b""), (f"{root}/_outputs.json", json.dumps(manifest).encode())]
 
 
 def reencode(path: str) -> bytes:
@@ -299,6 +448,7 @@ def main() -> int:
         data = reencode(path)
         scan(path, data)
         pending.append((path.lstrip("/"), data))
+        pending.extend(cache_markers(path))
         total += len(data)
         log(f"   image {len(data) / 1048576:6.1f} MB  {path[:20]}...")
     ti_dir = args.target_images
@@ -310,7 +460,8 @@ def main() -> int:
                     data = f.read()
                 scan(p, data)
                 pending.append((f"data/target_images/{fn}", data))
-    for name, data in pano_files():
+    extra_files = [*pano_files(), *preview_bases(db_path)]
+    for name, data in extra_files:
         scan(name, data)
         pending.append((name, data))
     tar_mb = sum(len(d) for _, d in pending) / 1048576

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -17,6 +18,9 @@ DEMO_ENV = "ASTROLAB_DEMO"
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # GET routes that start work or read outside the demo's own files. Refused in demo mode.
 BLOCKED_GET_PREFIXES: tuple[str, ...] = ()
+
+# POST routes that only render a picture and change nothing, so the editor's tiles still load.
+READ_ONLY_POSTS = re.compile(r"^/api/projects/[^/]+/quick-preview$")
 
 _REFUSAL = json.dumps(
     {"detail": "This is a read-only demo. Install astrolab to change things."}
@@ -34,9 +38,14 @@ class ReadOnlyDemoMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and (
-            scope["method"] not in READ_METHODS or scope["path"].startswith(BLOCKED_GET_PREFIXES)
-        ):
+        refused = scope["type"] == "http" and (
+            (
+                scope["method"] not in READ_METHODS
+                and not (scope["method"] == "POST" and READ_ONLY_POSTS.match(scope["path"]))
+            )
+            or scope["path"].startswith(BLOCKED_GET_PREFIXES)
+        )
+        if refused:
             await send(
                 {
                     "type": "http.response.start",

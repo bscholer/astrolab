@@ -9,7 +9,7 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from server.api import app
-from server.demo import ReadOnlyDemoMiddleware, is_demo
+from server.demo import READ_ONLY_POSTS, ReadOnlyDemoMiddleware, is_demo
 
 
 @pytest.fixture()
@@ -27,10 +27,20 @@ def test_every_write_route_is_refused(guarded):
         if not isinstance(route, APIRoute):
             continue
         for method in route.methods - {"GET", "HEAD", "OPTIONS"}:
-            resp = guarded.request(method, _fill(route.path), json={})
+            path = _fill(route.path)
+            if method == "POST" and READ_ONLY_POSTS.match(path):
+                continue
+            resp = guarded.request(method, path, json={})
             assert resp.status_code == 403, f"{method} {route.path} got through"
             checked += 1
     assert checked > 20
+
+
+def test_the_quick_preview_post_gets_through(guarded):
+    resp = guarded.post("/api/projects/nope/quick-preview", json={})
+    assert resp.status_code != 403
+    assert guarded.put("/api/projects/nope/quick-preview", json={}).status_code == 403
+    assert guarded.post("/api/projects/nope/quick-preview/extra", json={}).status_code == 403
 
 
 def test_unknown_methods_and_paths_are_refused(guarded):
