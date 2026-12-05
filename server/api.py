@@ -125,7 +125,7 @@ from server.job_builder import (
 )
 from server.jobs import JobManager
 from server.local_usage import LocalUsage
-from server.masters import MasterKeeper, master_projects
+from server.masters import MasterKeeper, master_projects, stackable_session_ids
 from server.metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from server.metrics import render_metrics
 from server.models import CalibrationSpec, Job, Template
@@ -2511,10 +2511,14 @@ def _suggestions_for_project(
             return canon_instrument(a) == canon_instrument(b)
         return a == b
 
+    # Same bar as masters: a short or mostly failed session isn't offered.
+    stackable = stackable_session_ids(conn)
     pool = {
         sid
         for sid, r in rows.items()
-        if sid not in existing and all(same(f, r[f], compat_reference[f]) for f in fields)
+        if sid in stackable
+        and sid not in existing
+        and all(same(f, r[f], compat_reference[f]) for f in fields)
     }
     if not pool:
         return empty

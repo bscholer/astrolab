@@ -67,6 +67,25 @@ add almost nothing."""
 EVERY_S = 600
 
 
+def worth_stacking(exptime: float | None, usable_s: float | None) -> bool:
+    """The one rule for a session being worth adding to a stack: long enough
+    subs and enough usable exposure. Masters and the project page's "add more
+    sessions" suggestion both use it."""
+    return (exptime or 0) >= MIN_EXPTIME_S and (usable_s or 0) >= MIN_SESSION_S
+
+
+def stackable_session_ids(conn: sqlite3.Connection) -> set[int]:
+    """Kept sessions that pass `worth_stacking`, by the curator's usable time."""
+    return {
+        r["id"]
+        for r in conn.execute(
+            "SELECT s.id, s.exptime, v.usable_s FROM sessions s "
+            "JOIN session_verdicts v ON v.session_id = s.id AND v.verdict = 'keep'"
+        )
+        if worth_stacking(r["exptime"], r["usable_s"])
+    }
+
+
 @dataclass
 class Group:
     key: str
@@ -166,9 +185,7 @@ def groups(conn: sqlite3.Connection, now: float | None = None) -> dict[str, Grou
         ORDER BY s.started_at
         """
     ):
-        if (r["exptime"] or 0) < MIN_EXPTIME_S or r["id"] not in frames:
-            continue
-        if (r["usable_s"] or 0) < MIN_SESSION_S:
+        if r["id"] not in frames or not worth_stacking(r["exptime"], r["usable_s"]):
             continue
         rows.append(r)
 

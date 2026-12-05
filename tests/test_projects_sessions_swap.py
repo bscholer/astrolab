@@ -43,7 +43,10 @@ def _seed_session(
     n_frames: int = 3,
     resolved_canonical: str | None = "NGC 598",
     radec: tuple[float, float] | None = None,
+    usable_s: float | None = 600.0,
 ) -> None:
+    """`usable_s` is the curator's verdict for the session (None: no verdict).
+    Suggestions only offer sessions kept with at least masters.MIN_SESSION_S."""
     folder.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
     for i in range(n_frames):
@@ -73,6 +76,10 @@ def _seed_session(
                 n_frames,
             ),
         )
+        if usable_s is not None:
+            conn.execute(
+                "INSERT INTO session_verdicts VALUES (?, 'keep', ?, 0)", (session_id, usable_s)
+            )
         for p in paths:
             ra, dec = radec if radec else (None, None)
             cur = conn.execute(
@@ -151,6 +158,24 @@ def test_suggestions_inline_on_project_response(client) -> None:
     assert sugg["frame_count"] == 6  # 3 + 3
     assert sugg["integration_seconds"] == pytest.approx(180.0)  # 2 * 3 * 30
     assert sugg["suggestions_token"]
+
+
+def test_suggestions_skip_sessions_masters_would_skip(client) -> None:
+    """Short or mostly failed sessions (little usable time) aren't offered."""
+    c, db_path, tmp_path = client
+    with open_db(db_path) as conn:
+        _seed_session(conn, session_id=1, folder=tmp_path / "s1")
+        _seed_session(conn, session_id=2, folder=tmp_path / "s2")
+        _seed_session(conn, session_id=3, folder=tmp_path / "s3", usable_s=120.0)
+        _seed_session(conn, session_id=4, folder=tmp_path / "s4", usable_s=None)
+    r = c.post(
+        "/api/projects/from_sessions",
+        json={"session_ids": [1], "template_id": "calibrate_register_stack"},
+    )
+    assert r.status_code == 200, r.text
+    pid = r.json()["id"]
+    _drain_job(c, r.json()["current_job_id"])
+    assert c.get(f"/api/projects/{pid}/suggestions").json()["session_ids"] == [2]
 
 
 def test_suggestions_treat_the_renamed_scope_as_the_same_scope(client) -> None:
