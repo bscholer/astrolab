@@ -417,6 +417,32 @@ def master_projects(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
     }
 
 
+def will_join(conn: sqlite3.Connection, key: str, session_ids: list[int]) -> list[int]:
+    """Which of these sessions (on the master's patch of sky, with its stack
+    fields) the keeper will add on its own: ones it hasn't offered before,
+    long enough, and kept or still waiting for the curator. They join about
+    SETTLE_S after the night's last frame reaches disk."""
+    row = conn.execute("SELECT seen FROM target_masters WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return []
+    seen = {int(s) for s in json.loads(row[0] or "[]")}
+    out = []
+    for sid in session_ids:
+        if sid in seen:
+            continue
+        r = conn.execute(
+            "SELECT s.exptime, v.verdict, v.usable_s FROM sessions s"
+            " LEFT JOIN session_verdicts v ON v.session_id = s.id WHERE s.id = ?",
+            (sid,),
+        ).fetchone()
+        if r is None or (r[0] or 0) < MIN_EXPTIME_S or r[1] == "scrap":
+            continue
+        if r[1] == "keep" and (r[2] or 0) < MIN_SESSION_S:
+            continue
+        out.append(sid)
+    return out
+
+
 class MasterKeeper:
     def __init__(self, db_path: Path, projects: Any, enabled: Callable[[], bool]) -> None:
         self._db_path = db_path

@@ -241,7 +241,7 @@
                   class="panel"
                   class:done
                   class:now={obs?.target === p.name}
-                  title="{p.name}: {fmtHours(timeOn(p.name))}, counting every kept session over it"
+                  title="{p.name}: {fmtHours(timeOn(p.name))}, counting every kept session over it through the same filter"
                 >
                   {panelNumber(p)}<span class="ptime">{fmtHours(timeOn(p.name))}</span>
                 </span>

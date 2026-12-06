@@ -78,6 +78,9 @@
     /** Extras stacked at the very bottom of session-content, after the
      *  notes panel. The Library uses this for the per-row Run panel. */
     extrasAfterNotes?: Snippet;
+    /** A short label at the start of the head row, e.g. 'Panel 3' when the
+     *  Library lists a mosaic's sessions together. */
+    tag?: string;
   };
 
   let {
@@ -98,6 +101,7 @@
     calTitle,
     extrasAfterBody,
     extrasAfterNotes,
+    tag,
   }: Props = $props();
 
 
@@ -115,6 +119,7 @@
   {/if}
   <div class="session-content">
     <div class="session-head">
+      {#if tag}<span class="session-tag">{tag}</span>{/if}
       <span class="session-when">{shortDate}</span>
       <span class="session-tags muted">
         {s.exptime ?? '?'}s · gain {s.gain ?? '?'}
@@ -283,6 +288,14 @@
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
     font-weight: 600;
+  }
+  .session-tag {
+    flex-shrink: 0;
+    font-size: 0.75rem;
+    padding: 0.05rem 0.45rem;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    color: var(--fg-mute);
   }
   .session-tags {
     font-size: 0.8rem;

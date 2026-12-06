@@ -20,7 +20,7 @@ from pathlib import Path
 
 from server.paths import astrolab_home
 
-CURRENT_SCHEMA_VERSION = 20
+CURRENT_SCHEMA_VERSION = 21
 
 
 # Each entry runs once when the DB is at version N-1, advancing it to N.
@@ -513,6 +513,12 @@ MIGRATIONS: dict[int, list[str]] = {
         )
         """,
         "INSERT INTO schema_version (version) VALUES (20)",
+    ],
+    21: [
+        # 1 once the user has named the project. Their name then wins over
+        # the catalog's common name in the UI (server/api.py ProjectDisplay).
+        "ALTER TABLE projects ADD COLUMN named INTEGER NOT NULL DEFAULT 0",
+        "INSERT INTO schema_version (version) VALUES (21)",
     ],
 }
 

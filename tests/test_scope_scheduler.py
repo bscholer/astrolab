@@ -443,6 +443,8 @@ def test_switching_target_does_not_credit_the_previous_targets_job():
         lambda: [Candidate("a", 0, 0, exposure_s=30), Candidate("b", 0, 0, exposure_s=30)],
         FakeObserver(),
     )
+    # The scope's job from before this process started is the baseline.
+    s._account("a", {"id": "j0", "captured": 7, "failed": 0})
     s._account("a", {"id": "j1", "captured": 100, "failed": 0})
     assert s._integrated["a"] == 100 * 30
     # Calibrating "b" fails, then "a" again, then "b": still job j1 each time.
@@ -468,7 +470,7 @@ def test_time_shot_under_other_names_counts_where_it_covers():
     obs = FakeObserver()
     s = Scheduler(
         lambda: FakeClient(), lambda: LOC, lambda: [heart, soul], obs,
-        clock=lambda: NIGHT, sky_credit=lambda c: credit[c.name],
+        clock=lambda: NIGHT, sky_credit=lambda c, _f: credit[c.name],
     )
     s.enabled = True
     s.tick()
@@ -477,7 +479,7 @@ def test_time_shot_under_other_names_counts_where_it_covers():
 
 
 def test_a_broken_sky_lookup_falls_back_to_time_by_name():
-    def broken(_c):
+    def broken(_c, _f):
         raise RuntimeError("db gone")
 
     obs = FakeObserver()
@@ -498,13 +500,44 @@ def test_time_under_other_names_counts_towards_the_goal_and_shows():
     obs = FakeObserver()
     s = Scheduler(
         lambda: FakeClient(), lambda: LOC, lambda: [heart, soul], obs,
-        clock=lambda: NIGHT, sky_credit=lambda c: credit[c.name],
+        clock=lambda: NIGHT, sky_credit=lambda c, _f: credit[c.name],
     )
     s.enabled = True
     assert s._goal_reached() == {heart.name}
     s.tick()
     assert obs.started == [soul.name]
     assert s.snapshot()["time_on_s"] == {heart.name: 6.6 * 3600, soul.name: 0.0}
+
+
+def test_a_restart_mid_capture_does_not_credit_the_running_job_again():
+    """After a restart the scope still reports the job it was on; its frames
+    so far were credited by the process before. Only new frames count."""
+    s = Scheduler(
+        lambda: FakeClient(), lambda: LOC, lambda: [Candidate("a", 0, 0, exposure_s=15)],
+        FakeObserver(), load_progress=lambda: {"a": 120 * 15.0},
+    )
+    s._account("a", {"id": "j1", "captured": 120, "failed": 3})
+    assert s._integrated["a"] == 120 * 15
+    s._account("a", {"id": "j1", "captured": 130, "failed": 3})
+    assert s._integrated["a"] == 130 * 15
+
+
+def test_sky_credit_asks_for_the_filter_the_target_shoots_with():
+    """A duo-band panel over hours of astro nights still needs its own hours:
+    the scheduler asks for time through its filter only."""
+    up = _target("x")
+    panel = Candidate("Heart panel 2 of 4", up.ra_deg, up.dec_deg, filter="duo", goal_hours=6)
+    galaxy = Candidate("M 33", up.ra_deg, up.dec_deg, object_type="Galaxy", goal_hours=3)
+    asked = {}
+
+    def credit(c, filt):
+        asked[c.name] = filt
+        return 6.6 * 3600 if filt == "astro" else 0.0
+
+    s = Scheduler(lambda: FakeClient(), lambda: LOC, lambda: [panel, galaxy], FakeObserver(),
+                  clock=lambda: NIGHT, sky_credit=credit)
+    assert s._goal_reached() == {galaxy.name}
+    assert asked == {panel.name: "duo", galaxy.name: "astro"}
 
 
 def test_the_skyline_and_learned_patches_both_block():

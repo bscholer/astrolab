@@ -58,13 +58,16 @@ class Scheduler:
         save_progress: Callable[[dict[str, float]], None] | None = None,
         skymap: SkyMap | None = None,
         rescue_share: Callable[[str], float | None] | None = None,
-        sky_credit: Callable[[Candidate], float] | None = None,
+        sky_credit: Callable[[Candidate, str], float] | None = None,
         skyline: Callable[[], Skyline | None] | None = None,
     ) -> None:
         """rescue_share(target) is the share of the target's recent failed frames
         our own triage finds good enough to stack (None while unknown). The scope
         flags many usable frames as failed; this corrects the rejection streak,
-        the credited integration time and what the sky map learns."""
+        the credited integration time and what the sky map learns.
+
+        sky_credit(target, filter) is the kept time other targets' sessions
+        through that filter put over the target (mosaic panels and the like)."""
         self._get_client = get_client
         self._get_site = get_site
         self._get_targets = get_targets
@@ -257,6 +260,13 @@ class Scheduler:
         """
         captured, failed = job.get("captured") or 0, job.get("failed") or 0
         job_id = job.get("id")
+        if job_id is not None and self._streak_job is None and self._streak == (None, 0, 0, 0):
+            # First look at a job since this process started, as after a restart
+            # mid-capture: its frames so far were credited before the restart, so
+            # they are the baseline, not new frames.
+            self._streak_job = job_id
+            self._streak = (target, captured, failed, 0)
+            return 0
         name, last_c, last_f, streak = self._streak
         new_job = captured < last_c or (
             job_id is not None and self._streak_job is not None and job_id != self._streak_job
@@ -328,15 +338,18 @@ class Scheduler:
 
     def _time_on(self, targets: list[Candidate]) -> dict[str, float]:
         """Seconds each target already has: what this scheduler shot under its
-        name, plus kept time from other sessions whose frames cover it (a
-        mosaic panel over the Heart counts for the Heart, and the other way
-        round), so the night goes where the stack is thinnest."""
+        name, plus kept time through the same filter from other sessions whose
+        frames cover it (a mosaic panel over the Heart counts for the Heart, and
+        the other way round), so the night goes where the stack is thinnest."""
         out = {}
         for c in targets:
             extra = 0.0
             if self._sky_credit is not None:
                 try:
-                    extra = self._sky_credit(c)
+                    # Only time through the filter the target shoots with: astro
+                    # nights over a duo-band panel can't go in its stack.
+                    filt = scope_plan.capture_settings(c, self._capture_options).filter
+                    extra = self._sky_credit(c, filt)
                 except Exception:
                     log.warning("could not look up time shot over %s", c.name, exc_info=True)
             out[c.name] = self._integrated.get(c.name, 0.0) + extra

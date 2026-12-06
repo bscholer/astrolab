@@ -178,7 +178,7 @@
       {@const s = storageById.get(r.id)}
       {@const activeJob = activeByJobId.get(r.current_job_id)}
       {@const c = r.capture}
-      {@const common = c?.target_common_name && c.target_common_name !== r.name ? c.target_common_name : null}
+      {@const common = !r.named && c?.target_common_name && c.target_common_name !== r.name ? c.target_common_name : null}
       {@const failed = !activeJob && r.current_failed}
       {@const pct = activeJob ? Math.round(activeJob.progress * 100) : 0}
       <li class="card" class:busy={busyId === r.id} style="--stagger: {i}">

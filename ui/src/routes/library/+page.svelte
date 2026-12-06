@@ -17,7 +17,7 @@
     type TargetSummary
   } from '$lib/api';
   import { toast } from '$lib/toast.svelte';
-  import { shortAgo, formatBytes, formatIntegrationTime, templateShortName } from '$lib/format';
+  import { shortAgo, formatBytes, formatIntegrationTime, projectTitle, templateShortName } from '$lib/format';
   import SessionRow from '$lib/SessionRow.svelte';
   import LocalStorage from '$lib/LocalStorage.svelte';
   import NasStorage from '$lib/NasStorage.svelte';
@@ -71,7 +71,79 @@
     return out;
   });
 
-  const openTarget = $derived(targets?.find((t) => t.id === openTargetId) ?? null);
+  /** A tile: one target, or every panel of one mosaic, which the scope
+   *  files as a target per panel ('IC 1805 panel 3 of 4'). `id` is the
+   *  smallest member's, so a tile keeps its id as panels arrive. */
+  type LibEntry = TargetSummary & { ids: number[]; panels: number[] };
+
+  const entries = $derived.by(() => {
+    if (!targets) return null;
+    const out: LibEntry[] = [];
+    const byMosaic = new Map<string, LibEntry>();
+    for (const t of targets) {
+      if (!t.mosaic) {
+        out.push({ ...t, ids: [t.id], panels: [] });
+        continue;
+      }
+      const e = byMosaic.get(t.mosaic);
+      if (!e) {
+        const first: LibEntry = {
+          ...t,
+          name: `${t.mosaic} mosaic`,
+          resolved_as: null,
+          ids: [t.id],
+          panels: t.panel != null ? [t.panel] : [],
+        };
+        byMosaic.set(t.mosaic, first);
+        out.push(first);
+        continue;
+      }
+      e.id = Math.min(e.id, t.id);
+      e.ids.push(t.id);
+      if (t.panel != null) e.panels.push(t.panel);
+      e.session_count += t.session_count;
+      e.frame_count += t.frame_count;
+      e.failed_count += t.failed_count;
+      e.bytes_on_disk += t.bytes_on_disk;
+      e.integration_seconds = (e.integration_seconds ?? 0) + (t.integration_seconds ?? 0) || null;
+      if (t.last_session_at && (!e.last_session_at || t.last_session_at > e.last_session_at)) {
+        e.last_session_at = t.last_session_at;
+      }
+    }
+    for (const e of byMosaic.values()) e.panels.sort((a, b) => a - b);
+    return out;
+  });
+
+  const openTarget = $derived(entries?.find((t) => t.id === openTargetId) ?? null);
+
+  /** Projects made from any of the entry's targets, newest edit first. */
+  function entryProjects(e: LibEntry): ProjectSummary[] {
+    const seen = new Map<string, ProjectSummary>();
+    for (const id of e.ids) for (const p of projectsFor.get(id) ?? []) seen.set(p.id, p);
+    return [...seen.values()].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  }
+
+  /** The entry's sessions, every panel's for a mosaic, oldest first. Undefined
+   *  until the details have loaded. */
+  function entryDetail(e: LibEntry): TargetDetail | undefined {
+    const parts = e.ids.map((id) => targetDetails.get(id));
+    if (parts.some((d) => d === undefined)) return undefined;
+    if (parts.length === 1) return parts[0];
+    const sessions = parts
+      .flatMap((d) => d!.sessions)
+      .sort((a, b) => (a.started_at ?? '').localeCompare(b.started_at ?? ''));
+    return { ...parts[0]!, name: e.name, sessions };
+  }
+
+  /** 'Panel 3' for a session of a mosaic panel. */
+  function panelTag(s: SessionSummary): string | undefined {
+    const m = / panel (\d+) of \d+$/.exec(s.target_name ?? '');
+    return m ? `Panel ${m[1]}` : undefined;
+  }
+
+  function panelList(e: LibEntry): string {
+    return e.panels.length === 1 ? `panel ${e.panels[0]}` : `panels ${e.panels.join(', ')}`;
+  }
 
   function keptPct(t: TargetSummary): number | null {
     return t.frame_count > 0 ? Math.round(((t.frame_count - t.failed_count) / t.frame_count) * 100) : null;
@@ -177,11 +249,11 @@
   }
 
   const sortedTargets = $derived.by(() => {
-    if (!targets) return null;
+    if (!entries) return null;
     // Name ascending (A->Z), the quantitative modes descending
     // (most-integrated / most-recent first).
     const descending = sortMode !== 'name';
-    return [...targets].sort((a, b) =>
+    return [...entries].sort((a, b) =>
       cmpSortKeys(targetSortKey(a, sortMode), targetSortKey(b, sortMode), descending),
     );
   });
@@ -647,7 +719,7 @@
       const updated = resp.session;
       // Re-thread the server's normalized value into the in-memory
       // target detail map so subsequent reads see the saved state.
-      const detail = targetDetails.get(openTargetId ?? -1);
+      const detail = [...targetDetails.values()].find((d) => d.sessions.some((x) => x.id === s.id));
       if (detail) {
         const nextSessions = detail.sessions.map((existing) =>
           existing.id === s.id ? updated : existing
@@ -767,7 +839,7 @@
   <ul class="grid">
     {#each sortedTargets ?? [] as t, i (t.id)}
       {@const kept = keptPct(t)}
-      {@const nProj = projectsFor.get(t.id)?.length ?? 0}
+      {@const nProj = entryProjects(t).length}
       <li
         class:cascade={cascadeOnLoad}
         style={cascadeOnLoad ? `--stagger: ${i}` : ''}
@@ -776,6 +848,7 @@
         <button type="button" class="tile" class:on={openTargetId === t.id} onclick={() => openTarget_(t.id)}>
           <span class="tname">{t.common_name ?? t.name}</span>
           {#if t.common_name}<span class="tcat">{t.name}</span>{/if}
+          {#if t.ids.length > 1 || t.panels.length}<span class="tcat">{panelList(t)}</span>{/if}
           <span class="tint num">{t.integration_seconds && t.integration_seconds > 0 ? formatIntegrationTime(t.integration_seconds) : 'No usable time'}</span>
           <span class="tmeta">
             {t.session_count} session{t.session_count === 1 ? '' : 's'}{#if t.last_session_at}&nbsp;· last {shortDay(t.last_session_at)}{/if}
@@ -792,14 +865,15 @@
 
 {#if openTarget && view === 'library'}
   {@const t = openTarget}
-  {@const tProjects = projectsFor.get(t.id) ?? []}
-  {@const detail = targetDetails.get(t.id)}
+  {@const tProjects = entryProjects(t)}
+  {@const detail = entryDetail(t)}
   <button type="button" class="scrim" aria-label="Close" onclick={() => openTarget_(t.id)} transition:fade={{ duration: 150 }}></button>
   <div class="drawer" role="dialog" aria-modal="true" aria-label={t.common_name ?? t.name} transition:fly={{ x: 40, duration: 220, easing: cubicOut }}>
     <header class="drawer-head">
       <div class="drawer-title">
         <h2>{t.common_name ?? t.name}</h2>
         {#if t.common_name}<span class="cat muted">{t.name}</span>{/if}
+        {#if t.panels.length}<span class="cat muted">{panelList(t)}</span>{/if}
       </div>
       <button type="button" class="close" aria-label="Close" onclick={() => openTarget_(t.id)}>&times;</button>
     </header>
@@ -813,7 +887,7 @@
         {#each tProjects as pr (pr.id)}
           <a class="proj" href="/projects/{pr.id}">
             {#if pr.preview_hash && pr.preview_port}<img src={api.previewThumbUrl(pr.preview_hash, pr.preview_port)} alt="" loading="lazy" />{/if}
-            <span><b>{pr.display?.name ?? pr.name}</b><span class="muted small">{templateShortName(pr.template_id)} · {pr.source_session_ids.length} session{pr.source_session_ids.length === 1 ? '' : 's'}</span></span>
+            <span><b>{projectTitle(pr)}</b><span class="muted small">{templateShortName(pr.template_id)} · {pr.source_session_ids.length} session{pr.source_session_ids.length === 1 ? '' : 's'}</span></span>
           </a>
         {/each}
       </div>
@@ -882,6 +956,7 @@
           {@const blocked = !!reason && !checked}
           <SessionRow
             session={s}
+            tag={t.panels.length ? panelTag(s) : undefined}
             shortDate={shortDate(s.started_at)}
             notesOpen={notesOpenId === s.id}
             notesDraft={notesDraftById.get(s.id) ?? ''}

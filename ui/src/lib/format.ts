@@ -190,3 +190,15 @@ export function formatBytes(bytes: number): string {
   // <10 of a unit: one decimal; otherwise round to integer for compact display.
   return `${n < 10 && i > 0 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
 }
+
+/**
+ * The name to show for a project: the user's own once they have named it,
+ * else the catalog's common name (Heart Nebula), else the stored name.
+ */
+export function projectTitle(p: {
+  name: string;
+  named?: boolean;
+  display?: { name: string } | null;
+}): string {
+  return p.named ? p.name : (p.display?.name ?? p.name);
+}

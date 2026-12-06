@@ -183,6 +183,9 @@ class Project:
     description: str | None = None
     """Free-text notes the user attaches to the project. None when no
     note has been saved; the UI suppresses empty labels."""
+    named: bool = False
+    """True once the user has named the project: their name wins over the
+    catalog's common name in the UI."""
 
     def current_entry(self) -> HistoryEntry:
         # current_seq is always a valid index into history; we never let it drift.
@@ -209,6 +212,7 @@ class Project:
             "updated_at": self.updated_at,
             "cover_seq": self.cover_seq,
             "description": self.description,
+            "named": self.named,
         }
 
 
@@ -541,6 +545,22 @@ class ProjectManager:
         )
         return project
 
+    def rename(self, project_id: str, name: str) -> Project:
+        """Give the project the user's own name. Metadata: no new job."""
+        stripped = " ".join(name.split())
+        if not stripped:
+            raise ValueError("a project needs a name")
+        with self._lock:
+            project = self._records.get(project_id)
+        if project is None:
+            raise ProjectNotFound(project_id)
+        project.name = stripped
+        project.named = True
+        project.updated_at = _now()
+        self._persist_project(project, kind="update")
+        log.info("project renamed: %s -> %r", project_id, stripped)
+        return project
+
     def swap_sessions(
         self,
         project_id: str,
@@ -857,8 +877,8 @@ class ProjectManager:
                         INSERT INTO projects
                         (id, name, template_id, template_version, template_json,
                          base_job_json, current_seq, draft_mode, source_session_ids,
-                         created_at, updated_at, description)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         created_at, updated_at, description, named)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             project.id,
@@ -873,6 +893,7 @@ class ProjectManager:
                             project.created_at,
                             project.updated_at,
                             project.description,
+                            int(project.named),
                         ),
                     )
                 else:
@@ -880,7 +901,7 @@ class ProjectManager:
                         """
                         UPDATE projects
                         SET name=?, current_seq=?, draft_mode=?, cover_seq=?,
-                            updated_at=?, description=?
+                            updated_at=?, description=?, named=?
                         WHERE id=?
                         """,
                         (
@@ -890,6 +911,7 @@ class ProjectManager:
                             project.cover_seq,
                             project.updated_at,
                             project.description,
+                            int(project.named),
                             project.id,
                         ),
                     )
@@ -921,7 +943,7 @@ class ProjectManager:
                     UPDATE projects
                     SET name=?, base_job_json=?, current_seq=?, draft_mode=?,
                         source_session_ids=?, cover_seq=?, updated_at=?,
-                        description=?
+                        description=?, named=?
                     WHERE id=?
                     """,
                     (
@@ -933,6 +955,7 @@ class ProjectManager:
                         project.cover_seq,
                         project.updated_at,
                         project.description,
+                        int(project.named),
                         project.id,
                     ),
                 )
@@ -1092,6 +1115,7 @@ class ProjectManager:
                 if "description" in row.keys()  # noqa: SIM118
                 else None
             ),
+            named=bool(row["named"]) if "named" in row.keys() else False,  # noqa: SIM118
         )
         history_rows = conn.execute(
             "SELECT * FROM project_history WHERE project_id = ? ORDER BY seq ASC",

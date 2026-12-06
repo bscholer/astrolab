@@ -86,6 +86,9 @@ export interface TargetSummary {
   integration_seconds: number | null;
   // Total bytes on disk for all of the target's frames.
   bytes_on_disk: number;
+  // For a mosaic panel ('IC 1805 panel 3 of 4'): the mosaic's name and the panel's number.
+  mosaic?: string | null;
+  panel?: number | null;
 }
 
 export interface TargetDetail {
@@ -95,6 +98,8 @@ export interface TargetDetail {
   sky: SkyInfo | null;
   resolved_as: ResolvedAs | null;
   sessions: SessionSummary[];
+  mosaic?: string | null;
+  panel?: number | null;
 }
 
 // ----- session patch (reassign + metadata) -------------------------------
@@ -508,6 +513,9 @@ export interface SuggestedAdditions {
   // flag on this token so capturing a new session re-shows the banner
   // even after the user previously dismissed it.
   suggestions_token: string;
+  // For a target master with the keeper on: the suggested sessions it adds
+  // on its own once their night has settled.
+  joining_automatically?: number[];
 }
 
 export interface ProjectCapture {
@@ -572,6 +580,8 @@ export interface Project {
   // User-attached free-text notes. Null when no note has been saved;
   // the UI suppresses the label entirely in that case.
   description: string | null;
+  // True once the user has named the project: `name` then wins over `display`.
+  named?: boolean;
   // Catalog-resolved display info for the page header. Null for
   // multi-target / unresolved projects; UI falls back to `name`.
   display: ProjectDisplay | null;
@@ -618,9 +628,16 @@ export interface MasterAdviceRow {
   target: string;
   common_name: string | null;
   filter: string | null;
+  // Panels of the mosaic the plan shoots this master as; 1 otherwise. For a
+  // mosaic, advice is per panel and more time goes to every panel.
+  panels?: number;
   advice: MasterAdvice;
   plan: {
+    // The mosaic's name when the plan shoots this target as a mosaic.
     name: string;
+    names: string[];
+    mosaic: string | null;
+    // Per panel for a mosaic; shot_hours is then the thinnest panel's.
     goal_hours: number | null;
     shot_hours: number;
     remaining_hours: number | null;
@@ -710,6 +727,8 @@ export interface PatchProjectRequest {
   // Free-text notes. Empty string clears; omit to leave unchanged.
   // Updating description does NOT kick the pipeline.
   description?: string | null;
+  // Rename the project. Metadata like description: no new job.
+  name?: string;
 }
 
 /**

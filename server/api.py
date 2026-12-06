@@ -125,7 +125,7 @@ from server.job_builder import (
 )
 from server.jobs import JobManager
 from server.local_usage import LocalUsage
-from server.masters import MasterKeeper, master_projects, stackable_session_ids
+from server.masters import MasterKeeper, master_projects, stackable_session_ids, will_join
 from server.metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from server.metrics import render_metrics
 from server.models import CalibrationSpec, Job, Template
@@ -430,6 +430,10 @@ class TargetSummary(BaseModel):
     # frames table's `size` column, joined via session_frames so we don't
     # double-count when frames are shared across sessions.
     bytes_on_disk: int = 0
+    mosaic: str | None = None
+    """For a mosaic panel ('IC 1805 panel 3 of 4'), the mosaic's name."""
+    panel: int | None = None
+    """For a mosaic panel, its number in the grid."""
 
 
 class CalibrationStatus(BaseModel):
@@ -479,6 +483,8 @@ class TargetDetail(BaseModel):
     sky: SkyInfo | None = None
     resolved_as: ResolvedAs | None = None
     sessions: list[SessionSummary]
+    mosaic: str | None = None
+    panel: int | None = None
 
 
 class MasterRow(BaseModel):
@@ -687,7 +693,9 @@ def list_targets(conn: DBDep) -> list[TargetSummary]:
     ).fetchall()
     summaries: list[TargetSummary] = []
     for r in rows:
-        common, sky = _resolve_target_meta(r["name"])
+        panel = coverage.parse_panel(r["name"])
+        # A panel goes by its mosaic's catalog object (the Heart for 'IC 1805 panel 3 of 4').
+        common, sky = _resolve_target_meta(panel[0] if panel else r["name"])
         # 0 from the query means "nothing to integrate" — surface as None
         # so the UI can show '-' instead of '0s'.
         integ = float(r["integration_seconds"]) or None
@@ -704,6 +712,8 @@ def list_targets(conn: DBDep) -> list[TargetSummary]:
                 last_session_at=r["last_session_at"],
                 integration_seconds=integ,
                 bytes_on_disk=int(r["bytes_on_disk"] or 0),
+                mosaic=panel[0] if panel else None,
+                panel=panel[1] if panel else None,
             )
         )
     return summaries
@@ -729,7 +739,8 @@ def get_target(target_id: int, conn: DBDep) -> TargetDetail:
         """,
         (target_id,),
     ).fetchall()
-    common, sky = _resolve_target_meta(target["name"])
+    panel = coverage.parse_panel(target["name"])
+    common, sky = _resolve_target_meta(panel[0] if panel else target["name"])
     return TargetDetail(
         id=target["id"],
         name=target["name"],
@@ -737,6 +748,8 @@ def get_target(target_id: int, conn: DBDep) -> TargetDetail:
         sky=sky,
         resolved_as=_resolved_as_from_row(target),
         sessions=[_row_to_session_summary(conn, s, target_name=target["name"]) for s in sessions],
+        mosaic=panel[0] if panel else None,
+        panel=panel[1] if panel else None,
     )
 
 
@@ -1971,6 +1984,9 @@ class PatchProjectRequest(BaseModel):
     Updating description does NOT submit a new job; it's metadata,
     not pipeline input. We use model_fields_set on the request to
     distinguish 'description was supplied' from 'omitted'."""
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    """Rename the project. Metadata like `description`: no new job. A name
+    given here wins over the catalog's common name in the UI."""
 
 
 @app.post("/api/projects/from_session")
@@ -2451,6 +2467,9 @@ class SuggestedAdditions(BaseModel):
     frame_count: int
     integration_seconds: float
     suggestions_token: str
+    joining_automatically: list[int] = Field(default_factory=list)
+    """For a target master with the keeper on: the suggested sessions it will
+    add on its own once their night has settled (server/masters.py)."""
 
 
 def _suggestions_for_project(
@@ -2671,6 +2690,26 @@ def _attach_history_quality(project_dict: dict, conn: sqlite3.Connection) -> Non
         }
 
 
+def _suggestions_payload(
+    conn: sqlite3.Connection,
+    session_ids: list[str],
+    master: dict | None,
+    feet: dict[int, coverage.Footprint] | None = None,
+) -> dict | None:
+    """Suggestions for the project response; null when there are none, so the
+    UI's "render the banner" check is a single null guard."""
+    suggestions = _suggestions_for_project(conn, session_ids, feet)
+    if not suggestions.session_ids:
+        return None
+    if master is not None and get_setting(
+        SETTING_SCOPE_AUTO_STACK, False, db_path=job_manager.db_path
+    ):
+        suggestions.joining_automatically = will_join(
+            conn, master["key"], suggestions.session_ids
+        )
+    return suggestions.model_dump(mode="json")
+
+
 def _project_to_response(
     project, conn: sqlite3.Connection, feet: dict[int, coverage.Footprint] | None = None
 ) -> dict:
@@ -2685,11 +2724,9 @@ def _project_to_response(
     display = _display_for_project(conn, session_ids)
     payload["display"] = display.model_dump(mode="json") if display else None
     # Suggestions are sessions on the same patch of sky (same object or
-    # overlapping frames); null when there are none, so the UI's "render
-    # the banner" check is a single null guard.
-    suggestions = _suggestions_for_project(conn, session_ids, feet)
-    payload["suggested_additions"] = (
-        suggestions.model_dump(mode="json") if suggestions.session_ids else None
+    # overlapping frames).
+    payload["suggested_additions"] = _suggestions_payload(
+        conn, session_ids, payload["master"], feet
     )
     # Surface latest available template version so the UI can show / enable
     # the "Upgrade template" button only when there's something to move to.
@@ -2725,9 +2762,8 @@ def _project_list_entry(
     payload["master"] = masters.get(project.id)
     display = _display_for_project(conn, session_ids)
     payload["display"] = display.model_dump(mode="json") if display else None
-    suggestions = _suggestions_for_project(conn, session_ids, feet)
-    payload["suggested_additions"] = (
-        suggestions.model_dump(mode="json") if suggestions.session_ids else None
+    payload["suggested_additions"] = _suggestions_payload(
+        conn, session_ids, payload["master"], feet
     )
     return payload
 
@@ -2783,7 +2819,10 @@ def _target_image_path(canonical: str) -> Path:
     return sky_thumbs.custom_image_path(_target_image_root(), canonical)
 
 
-@app.patch("/api/projects/{project_id}")
+@app.patch(
+    "/api/projects/{project_id}",
+    responses={400: {"description": "the name is empty"}},
+)
 def patch_project(project_id: str, req: PatchProjectRequest, conn: DBDep) -> dict:
     """Apply param overrides (and optionally toggle draft_mode), submit a new
     job, and append a history entry. Returns the updated project.
@@ -2797,16 +2836,25 @@ def patch_project(project_id: str, req: PatchProjectRequest, conn: DBDep) -> dic
     UX doesn't kick the pipeline.
     """
     description_supplied = "description" in req.model_fields_set
+    name_supplied = req.name is not None
     overrides_supplied = "overrides" in req.model_fields_set
     draft_supplied = "draft_mode" in req.model_fields_set
     force_supplied = "force" in req.model_fields_set and req.force
 
     try:
-        # Description-only patch: skip overrides/job submission entirely.
-        # Without this, autosave-on-blur would tear down the in-flight
-        # job and queue a redundant new one for a metadata edit.
-        if description_supplied and not (overrides_supplied or draft_supplied or force_supplied):
-            project = project_manager.set_description(project_id, req.description)
+        if name_supplied:
+            project_manager.rename(project_id, req.name)
+        # Metadata-only patch (description, name): skip overrides/job
+        # submission entirely. Without this, autosave-on-blur would tear
+        # down the in-flight job and queue a redundant new one.
+        metadata_only = not (overrides_supplied or draft_supplied or force_supplied)
+        if metadata_only and (description_supplied or name_supplied):
+            if description_supplied:
+                project = project_manager.set_description(project_id, req.description)
+            else:
+                project = project_manager.get(project_id)
+                if project is None:
+                    raise ProjectNotFound(project_id)
         else:
             project = project_manager.patch(
                 project_id,
@@ -2821,6 +2869,8 @@ def patch_project(project_id: str, req: PatchProjectRequest, conn: DBDep) -> dic
                 project = project_manager.set_description(project_id, req.description)
     except ProjectNotFound as exc:
         raise HTTPException(status_code=404, detail=f"project {project_id} not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _project_to_response(project, conn)
 
 
@@ -3518,6 +3568,40 @@ def _stacked_output(project) -> tuple[str, Path] | None:
     return None
 
 
+def _plan_filter_kind(t: dict) -> str | None:
+    """The filter a plan row shoots with, as coverage.filter_kind names it."""
+    cand = Candidate(
+        t.get("name") or "", 0.0, 0.0, t.get("object_type"), t.get("filter"),
+        t.get("exposure_s"), t.get("gain"), t.get("goal_hours"),
+    )
+    return coverage.filter_kind(scope_plan.capture_settings(cand).filter)
+
+
+def _plan_rows_for(
+    plan_targets: list[dict], name: str, canonical: str | None, filter_name: str | None
+) -> list[dict]:
+    """The plan rows that shoot a master's target: the row of that name or catalog
+    object, or every panel of its mosaic, through the master's filter."""
+
+    def same_object(t: dict) -> bool:
+        if t.get("name") == name:
+            return True
+        hit = openngc_enrich(t.get("name"))
+        return bool(canonical and hit and hit.canonical == canonical)
+
+    kind = coverage.filter_kind(filter_name)
+    rows = [
+        t for t in plan_targets
+        if same_object(t) and (kind is None or _plan_filter_kind(t) == kind)
+    ]
+    if not rows:
+        return []
+    mosaic = rows[0].get("mosaic")
+    if mosaic:
+        return [t for t in plan_targets if t.get("mosaic") == mosaic]
+    return rows[:1]
+
+
 def _master_advice(conn: sqlite3.Connection, project) -> dict | None:
     """Noise, SNR and what more hours would buy for one target master."""
     info = master_projects(conn).get(project.id)
@@ -3542,35 +3626,40 @@ def _master_advice(conn: sqlite3.Connection, project) -> dict | None:
     ).fetchone()
     name = target["name"] if target else project.name
     canonical = target["resolved_canonical"] if target else None
+    filter_name = info["key"].split("|")[3] or None
     plan_targets = get_setting(SETTING_SCOPE_TARGETS, [], db_path=job_manager.db_path) or []
-
-    def same_object(t: dict) -> bool:
-        if t.get("name") == name:
-            return True
-        hit = openngc_enrich(t.get("name"))
-        return bool(canonical and hit and hit.canonical == canonical)
-
-    in_plan = next((t for t in plan_targets if same_object(t)), None)
-    shot = scope_scheduler.snapshot().get("integrated_s", {})
-    entry = openngc_enrich(canonical or name)
+    rows = _plan_rows_for(plan_targets, name, canonical, filter_name)
+    snap = scope_scheduler.snapshot()
+    time_on = snap.get("time_on_s") or snap.get("integrated_s", {})
+    entry = openngc_enrich(canonical or coverage.base_name(name))
+    # More time on a mosaic goes to every panel, so what it buys depends on a
+    # panel's depth, not the whole mosaic's.
+    panels = len(rows) if len(rows) > 1 else 1
+    depth_s = total_s / panels
     return {
         "project_id": project.id,
         "name": project.name,
         "target": name,
         "common_name": (entry.common_name if entry else None) or lookup_common_name(name),
-        "filter": info["key"].split("|")[3] or None,
-        "advice": advise(total_s, quality).as_dict(),
-        "plan": _plan_status(in_plan, shot, total_s) if in_plan else None,
+        "filter": filter_name,
+        "panels": panels,
+        "advice": advise(depth_s, quality).as_dict(),
+        "plan": _plan_status(rows, time_on, depth_s) if rows else None,
     }
 
 
-def _plan_status(target: dict, shot: dict, total_s: float) -> dict:
-    """Where a master's target stands in the scheduler, and what the rest of its goal buys."""
-    shot_h = shot.get(target["name"], 0.0) / 3600
-    goal = target.get("goal_hours")
+def _plan_status(rows: list[dict], time_on: dict, total_s: float) -> dict:
+    """Where a master's target stands in the scheduler, and what the rest of its
+    goal buys. A mosaic is as far along as its thinnest panel."""
+    shot_h = min(time_on.get(t["name"], 0.0) for t in rows) / 3600
+    goals = [t.get("goal_hours") for t in rows]
+    goal = None if any(g is None for g in goals) else min(goals)
     remaining_h = max(0.0, goal - shot_h) if goal else None
+    mosaic = rows[0].get("mosaic") if len(rows) > 1 else None
     return {
-        "name": target["name"],
+        "name": mosaic or rows[0]["name"],
+        "names": [t["name"] for t in rows],
+        "mosaic": mosaic,
         "goal_hours": goal,
         "shot_hours": shot_h,
         "remaining_hours": remaining_h,
@@ -3633,8 +3722,8 @@ def queue_more_data(project_id: str, req: MoreDataRequest, conn: DBDep) -> dict:
     advice = _master_advice(conn, project) if project else None
     if advice is None:
         raise HTTPException(status_code=404, detail=f"no target master {project_id}")
-    name = advice["plan"]["name"] if advice["plan"] else advice["target"]
-    entry = openngc_enrich(name)
+    names = advice["plan"]["names"] if advice["plan"] else [advice["target"]]
+    entry = openngc_enrich(names[0])
     ids = [int(s) for s in project.source_session_ids]
     marks = ",".join("?" * len(ids)) or "NULL"
     exposures = conn.execute(
@@ -3643,22 +3732,30 @@ def queue_more_data(project_id: str, req: MoreDataRequest, conn: DBDep) -> dict:
         ids,
     ).fetchall()
     targets = get_setting(SETTING_SCOPE_TARGETS, [], db_path=job_manager.db_path) or []
+    # Goals count the time the plan shows (shot under the name, plus same-filter
+    # sessions over it), so the new goal starts from that. A mosaic's panels
+    # each get the hours.
+    snap = scope_scheduler.snapshot()
+    time_on = snap.get("time_on_s") or snap.get("integrated_s", {})
+    target = None
     try:
-        updated, target = queue_more(
-            targets,
-            scope_scheduler.snapshot().get("integrated_s", {}),
-            name=name,
-            more_h=req.hours,
-            ra_deg=entry.ra_deg if entry else None,
-            dec_deg=entry.dec_deg if entry else None,
-            object_type=entry.object_type if entry else None,
-            filter_name=advice["filter"],
-            exposure_s=int(exposures[0]["exptime"]) if exposures else 30,
-            common_name=entry.common_name if entry else None,
-        )
+        for name in names:
+            targets, queued = queue_more(
+                targets,
+                time_on,
+                name=name,
+                more_h=req.hours,
+                ra_deg=entry.ra_deg if entry else None,
+                dec_deg=entry.dec_deg if entry else None,
+                object_type=entry.object_type if entry else None,
+                filter_name=advice["filter"],
+                exposure_s=int(exposures[0]["exptime"]) if exposures else 30,
+                common_name=entry.common_name if entry else None,
+            )
+            target = target or queued
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    set_setting(SETTING_SCOPE_TARGETS, updated, db_path=job_manager.db_path)
+    set_setting(SETTING_SCOPE_TARGETS, targets, db_path=job_manager.db_path)
     return {"target": target, "advice": _master_advice(conn, project)}
 
 
@@ -3828,21 +3925,27 @@ scope_scheduler = Scheduler(
     skymap=scope_skymap,
     skyline=lambda: _skyline(),
     rescue_share=lambda target: _live_rescue_share(target),
-    sky_credit=lambda c: _sky_credit(c),
+    sky_credit=lambda c, filt: _sky_credit(c, filt),
 )
 
 _SKY_CREDIT_S = 600
 _sky_credit_cache: dict[str, Any] = {"at": -_SKY_CREDIT_S, "sessions": []}
 
 
-def _sky_credit(c: Candidate) -> float:
-    """Kept seconds over a target from sessions shot under other names. Its
-    own sessions are what the scheduler already credits by name."""
+def _sky_credit(c: Candidate, filter_name: str | None) -> float:
+    """Kept seconds over a target through its filter from sessions shot under
+    other names. Its own sessions are what the scheduler already credits by name."""
     if time.monotonic() - _sky_credit_cache["at"] > _SKY_CREDIT_S:
         with _db() as conn:
             _sky_credit_cache["sessions"] = coverage.kept_sessions(conn)
         _sky_credit_cache["at"] = time.monotonic()
-    return coverage.shot_at(_sky_credit_cache["sessions"], c.ra_deg, c.dec_deg, skip_target=c.name)
+    return coverage.shot_at(
+        _sky_credit_cache["sessions"],
+        c.ra_deg,
+        c.dec_deg,
+        skip_target=c.name,
+        filter_name=filter_name,
+    )
 
 
 def _live_rescue_share(target: str) -> float | None:

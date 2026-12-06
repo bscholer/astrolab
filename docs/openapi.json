@@ -1011,6 +1011,19 @@
             ],
             "title": "Label"
           },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
           "overrides": {
             "anyOf": [
               {
@@ -2231,9 +2244,31 @@
             "title": "Id",
             "type": "integer"
           },
+          "mosaic": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mosaic"
+          },
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "panel": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Panel"
           },
           "resolved_as": {
             "anyOf": [
@@ -2324,9 +2359,31 @@
             ],
             "title": "Last Session At"
           },
+          "mosaic": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mosaic"
+          },
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "panel": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Panel"
           },
           "resolved_as": {
             "anyOf": [
@@ -3781,6 +3838,9 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "description": "the name is empty"
           },
           "422": {
             "content": {

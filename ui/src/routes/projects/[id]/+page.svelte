@@ -29,7 +29,7 @@
   } from '$lib/api';
   import { isNodeVisible } from '$lib/graph';
   import { toast } from '$lib/toast.svelte';
-  import { formatBytes, formatDuration, formatIntegrationTime, shortAgo } from '$lib/format';
+  import { formatBytes, formatDuration, formatIntegrationTime, projectTitle, shortAgo } from '$lib/format';
   import { createPipelineState } from '$lib/projects/usePipelineState.svelte';
   import { createJobSubscription } from '$lib/projects/useJobSubscription.svelte';
   import { createPatchQueue } from '$lib/projects/usePatchQueue.svelte';
@@ -99,6 +99,9 @@
 
   // Notes draft
   let descriptionDraft = $state<string>('');
+  // Renaming: the header turns into a text field while this is non-null.
+  let nameDraft = $state<string | null>(null);
+  let nameSaving = $state(false);
   let descriptionSaving = $state(false);
   let descriptionSaved = $state(false);
   let descriptionSavedTimer = $state<ReturnType<typeof setTimeout> | null>(null);
@@ -748,6 +751,40 @@
     }
   }
 
+  function startRename() {
+    if (!project) return;
+    nameDraft = projectTitle(project);
+  }
+
+  async function saveName() {
+    if (!project || nameDraft === null || nameSaving) return;
+    const next = nameDraft.trim();
+    if (!next || next === projectTitle(project)) {
+      nameDraft = null;
+      return;
+    }
+    nameSaving = true;
+    try {
+      project = await api.patchProject(project.id, { name: next });
+      nameDraft = null;
+    } catch (e) {
+      toast.error(`Couldn't rename: ${(e as Error).message}`);
+    } finally {
+      nameSaving = false;
+    }
+  }
+
+  function nameKeydown(e: KeyboardEvent) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveName();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      nameDraft = null;
+    }
+  }
+
   async function saveDescriptionOnBlur() {
     if (!project) return;
     const server = project.description ?? '';
@@ -818,6 +855,9 @@
     if (!project || view === 'edit') return;
     const meta = e.metaKey || e.ctrlKey;
     if (!meta) return;
+    // Undo in the name or notes field undoes the typing, not a version.
+    const el = e.target as HTMLElement | null;
+    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return;
     if (e.key === 'z' && !e.shiftKey) {
       e.preventDefault();
       const prev = project.current_seq - 1;
@@ -835,8 +875,8 @@
 {#if project && view === 'edit'}
   <Editor
     {project}
-    title={project.display?.name ?? project.name}
-    subtitle={project.display?.canonical && project.display.canonical !== project.display.name ? project.display.canonical : ''}
+    title={projectTitle(project)}
+    subtitle={project.display?.canonical && project.display.canonical !== projectTitle(project) ? project.display.canonical : ''}
     resultSrc={fullSrc}
     {rendering}
     nodeStatus={pipeline.nodeStatus}
@@ -862,7 +902,23 @@
   <div class="header">
     {#if project}
       <div class="title-block">
-        {#if project.display}
+        {#if nameDraft !== null}
+          <!-- svelte-ignore a11y_autofocus -->
+          <input
+            class="name-input"
+            aria-label="Project name"
+            maxlength="120"
+            bind:value={nameDraft}
+            onkeydown={nameKeydown}
+            onblur={saveName}
+            disabled={nameSaving}
+            autofocus
+          />
+        {:else if project.named}
+          <h1 title={project.display ? `Catalog: ${project.display.name} (${project.display.canonical})` : undefined}>
+            {project.name}
+          </h1>
+        {:else if project.display}
           {@const capName = subscription.activeJob?.capture?.target_name?.trim() ?? ''}
           {@const echo = capName && capName.toLowerCase() !== project.display.name.toLowerCase()}
           <h1 title="Catalog: {project.display.canonical}">
@@ -877,6 +933,15 @@
           <h1>{project.name}</h1>
         {/if}
       </div>
+      {#if nameDraft === null}
+        <button
+          type="button"
+          class="hbtn hbtn-icon"
+          onclick={startRename}
+          title="Rename"
+          aria-label="Rename project"
+        ><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" /></svg></button>
+      {/if}
       <span class="version muted small">
         v{project.current_seq + 1} of {project.history.length}
       </span>
@@ -931,11 +996,21 @@
 
   {#if project?.suggested_additions && !isDismissed(project.suggested_additions, project.id)}
     {@const s = project.suggested_additions}
+    {@const auto = s.joining_automatically?.length ?? 0}
     <div class="suggest-banner" role="status">
       <span class="suggest-text">
-        + Add {s.session_count} more session{s.session_count === 1 ? '' : 's'} to this project?
+        {#if auto === s.session_count}
+          {s.session_count} new session{s.session_count === 1 ? '' : 's'} on this patch of sky will join on {s.session_count === 1 ? 'its' : 'their'} own.
+        {:else}
+          + Add {s.session_count} more session{s.session_count === 1 ? '' : 's'} to this project?
+        {/if}
         <span class="muted small">
           {s.frame_count.toLocaleString()} frames, {formatIntegrationTime(s.integration_seconds)} of integration.
+          {#if auto === s.session_count}
+            The master takes a night in an hour after its last frame is copied from the scope. Add now to skip the wait.
+          {:else if auto > 0}
+            {auto} of them join on their own once their night is over.
+          {/if}
         </span>
       </span>
       <span class="suggest-actions">
@@ -944,7 +1019,7 @@
           class="hbtn"
           onclick={addSuggestedSessions}
           disabled={bannerSwapping}
-        >{bannerSwapping ? 'Adding...' : 'Add ->'}</button>
+        >{bannerSwapping ? 'Adding...' : auto === s.session_count ? 'Add now' : 'Add ->'}</button>
         <button
           type="button"
           class="hbtn dismiss"
@@ -1323,6 +1398,18 @@
     gap: 0.05rem;
     flex: 1;
     min-width: 0;
+  }
+  .name-input {
+    font: inherit;
+    font-size: 1.5rem;
+    line-height: 1.15;
+    width: 100%;
+    max-width: 32rem;
+    padding: 0.1rem 0.4rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-elev, transparent);
+    color: var(--fg);
   }
   .title-canonical {
     font-variant-numeric: tabular-nums;

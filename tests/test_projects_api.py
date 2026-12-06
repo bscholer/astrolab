@@ -675,3 +675,48 @@ def test_card_picture_comes_as_a_jpeg(client, tmp_path: Path, monkeypatch) -> No
     plain = client.get("/api/preview/abc/image")
     assert plain.headers["content-type"] == "image/png"
     assert "max-age=60" in plain.headers["cache-control"]
+
+
+# ---------------------------------------------------------------------------
+# Rename
+# ---------------------------------------------------------------------------
+
+
+def test_rename_sticks_and_marks_the_project_named(client, tmp_path: Path) -> None:
+    """A rename is metadata: no new version, and it survives a reload from the DB."""
+    src = _make_png(tmp_path / "in.png")
+    body = client.post("/api/projects", json=_payload(src, name="IC 1805")).json()
+    pid = body["id"]
+    assert body["named"] is False
+    _wait_for_job(client, body["current_job_id"])
+    versions = len(client.get(f"/api/projects/{pid}").json()["history"])
+
+    r = client.patch(f"/api/projects/{pid}", json={"name": "  Heart and  Soul  "})
+    assert r.status_code == 200
+    assert (r.json()["name"], r.json()["named"]) == ("Heart and Soul", True)
+    assert len(r.json()["history"]) == versions
+
+    project_manager.rehydrate()
+    again = client.get(f"/api/projects/{pid}").json()
+    assert (again["name"], again["named"]) == ("Heart and Soul", True)
+
+
+def test_rename_with_an_edit_does_both(client, tmp_path: Path) -> None:
+    src = _make_png(tmp_path / "in.png")
+    pid = client.post("/api/projects", json=_payload(src)).json()["id"]
+    r = client.patch(
+        f"/api/projects/{pid}",
+        json={"name": "Small", "overrides": {"ds": {"target_size_px": 32}}},
+    )
+    body = r.json()
+    assert body["name"] == "Small"
+    assert body["current_overrides"]["ds"]["target_size_px"] == 32
+
+
+def test_rename_rejects_a_blank_name(client, tmp_path: Path) -> None:
+    src = _make_png(tmp_path / "in.png")
+    pid = client.post("/api/projects", json=_payload(src, name="keep")).json()["id"]
+    assert client.patch(f"/api/projects/{pid}", json={"name": "   "}).status_code == 400
+    assert client.patch(f"/api/projects/{pid}", json={"name": ""}).status_code == 422
+    assert client.get(f"/api/projects/{pid}").json()["name"] == "keep"
+    assert client.patch("/api/projects/nope", json={"name": "x"}).status_code == 404

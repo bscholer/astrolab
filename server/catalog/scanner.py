@@ -375,17 +375,27 @@ def resolve_target(conn: sqlite3.Connection, target_id: int, name: str) -> None:
     against a freshly-created or freshly-rebound target without walking
     every row in the table.
     """
+    from server.coverage import parse_panel
+
     hit = openngc_enrich(name) if name else None
+    source = "name"
+    panel = parse_panel(name)
+    if hit is None and panel is not None:
+        # A mosaic panel is part of the object the mosaic is named after, even
+        # where its own frame centres nearer another one (a Heart panel over
+        # the Soul). 'mosaic' keeps it out of target merges, which go by name.
+        hit = openngc_enrich(panel[0])
+        source = "mosaic"
     if hit is not None:
         now = datetime.now(UTC).isoformat()
         conn.execute(
             "UPDATE targets SET "
             "  resolved_canonical = ?, "
             "  resolved_separation_arcmin = ?, "
-            "  resolved_source = 'name', "
+            "  resolved_source = ?, "
             "  resolved_at = ? "
             "WHERE id = ?",
-            (hit.canonical, 0.0, now, target_id),
+            (hit.canonical, 0.0, source, now, target_id),
         )
         return
 
@@ -452,7 +462,8 @@ def merge_duplicate_targets(conn: sqlite3.Connection) -> list[tuple[str, str]]:
     resolved only by position joins them when it is within
     MERGE_POSITION_ARCMIN. The target named exactly as the catalog object
     is kept, else the one with the most sessions. Sessions keep their
-    target across rescans, so a merge sticks. Returns (merged, kept) names.
+    target across rescans, so a merge sticks. Mosaic panels never merge: a
+    panel 17' from the Soul is not the Soul. Returns (merged, kept) names.
     """
     rows = conn.execute(
         """
@@ -462,8 +473,14 @@ def merge_duplicate_targets(conn: sqlite3.Connection) -> list[tuple[str, str]]:
         FROM targets t WHERE t.resolved_canonical IS NOT NULL
         """
     ).fetchall()
+    from server.coverage import parse_panel
+
     groups: dict[str, list[sqlite3.Row]] = {}
     for r in rows:
+        if parse_panel(r["name"]) is not None:
+            # Mosaic panels keep their own targets: the scheduler and the
+            # library know them by panel name.
+            continue
         if r["source"] == "name" or (r["sep"] is not None and r["sep"] <= MERGE_POSITION_ARCMIN):
             groups.setdefault(r["canonical"], []).append(r)
     merged: list[tuple[str, str]] = []

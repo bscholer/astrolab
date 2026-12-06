@@ -21,6 +21,9 @@ import sqlite3
 import statistics
 from dataclasses import dataclass
 
+from server.catalog.filter_aliases import canonicalize
+from server.recipes import is_duo
+
 # DWARF 3 tele: 3856 x 2180 px of 2 um behind 150 mm.
 TELE_W_DEG = 2.95
 TELE_H_DEG = 1.67
@@ -133,11 +136,23 @@ def contains(f: Footprint, ra_deg: float, dec_deg: float) -> bool:
     return abs(dx) <= f.width_deg / 2 and abs(dy) <= f.height_deg / 2
 
 
+def filter_kind(name: str | None) -> str | None:
+    """One name per physical filter, whichever vocabulary wrote it: the plan
+    says 'duo', lights say 'Duo' (stored as 'HaOIII'), file names 'Duo-Band'.
+    Broadband filters keep their own name in lower case ('astro', 'vis')."""
+    canonical = canonicalize(name)
+    if canonical is None:
+        return None
+    return "duo" if is_duo(canonical) else canonical.lower()
+
+
 @dataclass(frozen=True)
 class ShotSession:
     footprint: Footprint
     target: str
     usable_s: float
+    filter: str | None = None
+    """The session's filter_kind."""
 
 
 def kept_sessions(conn: sqlite3.Connection) -> list[ShotSession]:
@@ -146,36 +161,56 @@ def kept_sessions(conn: sqlite3.Connection) -> list[ShotSession]:
     if not feet:
         return []
     out = []
-    for sid, target, usable in conn.execute(
+    for sid, target, usable, filt in conn.execute(
         """
-        SELECT s.id, t.name, v.usable_s
+        SELECT s.id, t.name, v.usable_s, s.filter
         FROM sessions s
         JOIN targets t ON t.id = s.target_id
         JOIN session_verdicts v ON v.session_id = s.id AND v.verdict = 'keep'
         """
     ):
         if sid in feet and usable:
-            out.append(ShotSession(feet[sid], target, float(usable)))
+            out.append(ShotSession(feet[sid], target, float(usable), filter_kind(filt)))
     return out
 
 
 def shot_at(
-    sessions: list[ShotSession], ra_deg: float, dec_deg: float, skip_target: str | None = None
+    sessions: list[ShotSession],
+    ra_deg: float,
+    dec_deg: float,
+    skip_target: str | None = None,
+    filter_name: str | None = None,
 ) -> float:
     """Kept seconds of every session whose frames cover this point, whatever
     target they were shot under: a Heart and Soul mosaic panel counts for the
     Heart if it covers the Heart. `skip_target` leaves out one target's own
-    sessions, for callers that count those another way."""
+    sessions, for callers that count those another way. With `filter_name`,
+    only sessions through that filter count: astro nights don't fill a
+    duo-band goal, since they can't stack with it."""
+    kind = filter_kind(filter_name) if filter_name else None
     return sum(
         s.usable_s
         for s in sessions
-        if s.target != skip_target and contains(s.footprint, ra_deg, dec_deg)
+        if s.target != skip_target
+        and (kind is None or s.filter == kind)
+        and contains(s.footprint, ra_deg, dec_deg)
     )
 
 
 def base_name(target: str) -> str:
     """The mosaic's name for a panel target, or the name itself."""
     return target.split(PANEL_MARK, 1)[0]
+
+
+_PANEL_RE = re.compile(r"^(.+) panel (\d+) of (\d+)$")
+
+
+def parse_panel(target: str | None) -> tuple[str, int, int] | None:
+    """(mosaic, index, count) for a panel target named by panel_name, else None."""
+    m = _PANEL_RE.match((target or "").strip())
+    if m is None:
+        return None
+    return m.group(1), int(m.group(2)), int(m.group(3))
 
 
 def safe_name(name: str) -> str:
