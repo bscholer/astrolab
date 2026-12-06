@@ -338,53 +338,30 @@ class _NodePlan:
     params: Any
 
 
-def run_job(
+@dataclass
+class _JobPlan:
+    """What a job will do: each node's hash and cache state, and which misses
+    must run. Computed before anything executes or any frame is fetched."""
+
+    template: Template
+    by_id: dict[str, Any]
+    order: list[str]
+    plan: dict[str, _NodePlan]
+    refs: dict[str, Ref | list[Ref]]
+    must_run: set[str]
+
+
+def plan_job(
     template: Template,
     job: Job,
     *,
-    cache: ContentCache | None = None,
+    cache: ContentCache,
     profile: Profile | None = None,
-    progress: ProgressFn | None = None,
-    events: EventFn | None = None,
     force: bool = False,
-    cancel: threading.Event | None = None,
-    job_id: str | None = None,
-    db_path: Path | None = None,
-    cache_max_bytes: int | None = None,
-    offload: Callable[[int], int] | None = None,
-) -> dict[str, Ref]:
-    """Execute a Job and return a map of declared template outputs to Refs.
-
-    Returns the public outputs declared on Template.outputs (mapping
-    public_name -> Ref). Internal node Refs are reachable through the cache.
-
-    `events` (optional): structured event sink. Receives one dict per
-    node-lifecycle transition (node_started/cached/progress/completed/failed)
-    so callers can drive a UI. Use `progress` for a simple fraction-and-string
-    callback that doesn't care about node lifecycle.
-
-    `force`: when True, skip the cache lookup at every node but still write
-    fresh outputs back into it. Used by the 'Reprocess' affordance so users
-    can re-run a job from scratch (eg after a node version bump) without
-    invalidating the cache for everyone else.
-
-    `cancel`: a cooperative cancellation Event. Checked between nodes and
-    propagated into each node's RunContext so subprocess-wrapping nodes can
-    abort mid-run. Set this when the job is superseded (eg the user tweaked
-    a slider mid-pipeline) to free the worker for the new job.
-
-    `job_id`: when set, each node that actually runs (cache miss + must-run)
-    stamps an in-use marker on its output entry dir and every input entry
-    dir for the duration of the job. Cache eviction skips marked entries so
-    a concurrent cleanup can't rmtree the inputs while a node is mid-read.
-    Caller is responsible for clearing the marks at job termination via
-    `ContentCache.release_job_marks(job_id)`.
-    """
-    cache_obj: ContentCache = cache if cache is not None else ContentCache()
-    on_progress: ProgressFn = progress if progress is not None else _noop_progress
-    on_event: EventFn = events if events is not None else _noop_events
-    cancel_event: threading.Event = cancel if cancel is not None else threading.Event()
-
+) -> _JobPlan:
+    """Passes 1 and 2 of run_job: hash every node, then mark the misses that
+    must run (a template output, or feeding a must-run node)."""
+    cache_obj = cache
     template = expand_per_session(template, job)
     by_id = {n.id: n for n in template.nodes}
     order = _topo_order(template)
@@ -453,6 +430,81 @@ def run_job(
             continue
         if any(succ in must_run for succ in successors_of[nid]):
             must_run.add(nid)
+
+    return _JobPlan(
+        template=template, by_id=by_id, order=order, plan=plan, refs=refs, must_run=must_run,
+    )
+
+
+def inputs_to_fetch(
+    template: Template,
+    job: Job,
+    *,
+    cache: ContentCache,
+    profile: Profile | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """The job inputs some node that must run will read. A node that is cached,
+    or skipped because everything after it is cached, never opens its frames,
+    so a night whose stack is cached needs none of its raw frames back."""
+    planned = plan_job(template, job, cache=cache, profile=profile, force=force)
+    return {
+        key: ref for key, ref in job.inputs.items()
+        if key.split(".", 1)[0] in planned.must_run
+    }
+
+
+def run_job(
+    template: Template,
+    job: Job,
+    *,
+    cache: ContentCache | None = None,
+    profile: Profile | None = None,
+    progress: ProgressFn | None = None,
+    events: EventFn | None = None,
+    force: bool = False,
+    cancel: threading.Event | None = None,
+    job_id: str | None = None,
+    db_path: Path | None = None,
+    cache_max_bytes: int | None = None,
+    offload: Callable[[int], int] | None = None,
+) -> dict[str, Ref]:
+    """Execute a Job and return a map of declared template outputs to Refs.
+
+    Returns the public outputs declared on Template.outputs (mapping
+    public_name -> Ref). Internal node Refs are reachable through the cache.
+
+    `events` (optional): structured event sink. Receives one dict per
+    node-lifecycle transition (node_started/cached/progress/completed/failed)
+    so callers can drive a UI. Use `progress` for a simple fraction-and-string
+    callback that doesn't care about node lifecycle.
+
+    `force`: when True, skip the cache lookup at every node but still write
+    fresh outputs back into it. Used by the 'Reprocess' affordance so users
+    can re-run a job from scratch (eg after a node version bump) without
+    invalidating the cache for everyone else.
+
+    `cancel`: a cooperative cancellation Event. Checked between nodes and
+    propagated into each node's RunContext so subprocess-wrapping nodes can
+    abort mid-run. Set this when the job is superseded (eg the user tweaked
+    a slider mid-pipeline) to free the worker for the new job.
+
+    `job_id`: when set, each node that actually runs (cache miss + must-run)
+    stamps an in-use marker on its output entry dir and every input entry
+    dir for the duration of the job. Cache eviction skips marked entries so
+    a concurrent cleanup can't rmtree the inputs while a node is mid-read.
+    Caller is responsible for clearing the marks at job termination via
+    `ContentCache.release_job_marks(job_id)`.
+    """
+    cache_obj: ContentCache = cache if cache is not None else ContentCache()
+    on_progress: ProgressFn = progress if progress is not None else _noop_progress
+    on_event: EventFn = events if events is not None else _noop_events
+    cancel_event: threading.Event = cancel if cancel is not None else threading.Event()
+
+    planned = plan_job(template, job, cache=cache_obj, profile=profile, force=force)
+    template = planned.template
+    order, plan = planned.order, planned.plan
+    refs, must_run = planned.refs, planned.must_run
 
     # Hold every cache hit from now on: one may be an entry no project owns
     # (a failed run's leftovers), which cleanup removes on sight otherwise.

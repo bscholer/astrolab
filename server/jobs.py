@@ -735,12 +735,25 @@ class JobWorker:
         cancel: threading.Event,
         cache_max_bytes: int,
     ) -> None:
-        """Copy back from the NAS every offloaded capture folder this job's
-        frames live in, before the pipeline starts. Progress shows on the
-        job's first node of each night. Raises InputsUnavailable when it can't."""
+        """Copy back from the NAS the offloaded capture folders this job will
+        read, before the pipeline starts. A night whose stack is cached reads
+        none of its frames, so only inputs of nodes that must run count: a
+        finishing edit on an offloaded project copies nothing. Progress shows
+        on the job's first node of each night. Raises InputsUnavailable when
+        it can't."""
         from .archive import FetchError, fetch, needed
+        from .runtime import inputs_to_fetch
 
-        inputs = record.job.model_dump(mode="json").get("inputs") or {}
+        dumped = record.job.model_dump(mode="json").get("inputs") or {}
+        try:
+            used = inputs_to_fetch(
+                record.template, record.job, cache=self._cache, force=record.force,
+            )
+            inputs = {k: v for k, v in dumped.items() if k in used}
+        except Exception:  # planning trouble: fall back to fetching everything
+            log.warning("job %s: could not plan its inputs; fetching all", record.id[:8],
+                        exc_info=True)
+            inputs = dumped
         conn = open_catalog_db(self._db_path) if self._db_path else open_catalog_db()
         try:
             todo = needed(conn, inputs)

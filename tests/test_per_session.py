@@ -88,3 +88,28 @@ def test_nights_run_once_and_a_new_night_reuses_the_others(tmp_path: Path) -> No
     out = run_job(TEMPLATE, job3, cache=cache)
     assert out["image"].path.read_text() == "night_1:a+night_2:b+night_3:a"
     assert _Night.runs == 3  # only the new night ran
+
+
+def test_only_nights_that_must_run_need_their_frames(tmp_path: Path) -> None:
+    """The worker copies offloaded frames back from the NAS before a job. A
+    night whose stack is cached never opens its frames, so a finishing edit,
+    or one new night, must not pull every night's frames back."""
+    from server.runtime import inputs_to_fetch
+
+    cache = ContentCache(root=tmp_path / "cache")
+    two = _job(tmp_path, ["2", "10"])
+    assert set(inputs_to_fetch(TEMPLATE, two, cache=cache)) == {"night@2.lights", "night@10.lights"}
+
+    run_job(TEMPLATE, two, cache=cache)
+    assert inputs_to_fetch(TEMPLATE, two, cache=cache) == {}
+
+    # A finishing edit: the join reruns, the nights are cached.
+    edited = _job(tmp_path, ["2", "10"], {"join": {"tag": "y"}})
+    assert inputs_to_fetch(TEMPLATE, edited, cache=cache) == {}
+
+    # A new night: only its frames.
+    three = _job(tmp_path, ["2", "10", "11"])
+    assert set(inputs_to_fetch(TEMPLATE, three, cache=cache)) == {"night@11.lights"}
+
+    # Reprocess (force) reads everything.
+    assert len(inputs_to_fetch(TEMPLATE, two, cache=cache, force=True)) == 2
