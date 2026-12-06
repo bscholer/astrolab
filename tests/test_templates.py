@@ -19,11 +19,12 @@ def test_load_template_by_id() -> None:
     # bump invalidates downstream cache entries (intentional), so a stray
     # increment is something we want to catch in review, not let slip
     # silently.
-    assert t.version == 16
+    assert t.version == 17
     kinds = [n.kind for n in t.nodes]
     # Chain: convert -> calibrate -> resample -> pedestal -> bg_extract ->
     # register -> stack -> crop (auto-trims registration border on first run,
     # user box on subsequent) -> graxpert_bg (linear) ->
+    # color_calibrate (PCC/SPCC white balance, linear) ->
     # graxpert_denoise (linear) -> color_balance (SCNR green, linear) ->
     # auto_bp_shift (linear pre-stretch BP shift) -> stretch ->
     # starnet_extract (stretched) -> starnet_replace -> starnet_recombine ->
@@ -40,6 +41,7 @@ def test_load_template_by_id() -> None:
         "seq_stack",
         "crop",
         "graxpert",
+        "color_calibrate",
         "graxpert",
         "color_balance",
         "auto_bp_shift",
@@ -117,7 +119,8 @@ def test_crop_runs_before_stretch() -> None:
     # OSC: crop is now the first node after stack (no separate auto_crop).
     assert by_id["crop"].inputs["image"] == "stack.image"
     assert by_id["graxpert_bg"].inputs["image"] == "crop.image"
-    assert by_id["graxpert_denoise"].inputs["image"] == "graxpert_bg.image"
+    assert by_id["color_calibrate"].inputs["image"] == "graxpert_bg.image"
+    assert by_id["graxpert_denoise"].inputs["image"] == "color_calibrate.image"
     assert by_id["color_balance"].inputs["image"] == "graxpert_denoise.image"
     assert by_id["auto_bp_shift"].inputs["image"] == "color_balance.image"
     assert by_id["stretch"].inputs["image"] == "auto_bp_shift.image"

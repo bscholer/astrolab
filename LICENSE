@@ -25,3 +25,8 @@ THE SOFTWARE.
 Note: the OpenNGC catalog data vendored under catalogs/openngc/ is licensed
 separately under CC BY-SA 4.0 by Mattia Verga; see catalogs/openngc/SOURCE.md
 for attribution. The MIT license above covers the rest of this repository.
+
+The SPCC sensor, filter, and white-reference curves under catalogs/spcc/ come
+from the Siril SPCC database and are licensed separately under GPLv3; see
+catalogs/spcc/SOURCE.md. That includes the DWARF 3 Astro filter curve astrolab
+digitized from DWARFLAB's published graph.

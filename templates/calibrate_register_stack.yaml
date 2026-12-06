@@ -1,5 +1,5 @@
 id: calibrate_register_stack
-version: 16
+version: 17
 # v13 added an rgb_equal node between auto_bp_shift and stretch; v14 removes
 # it after testing showed the extra equalization pass was not needed in practice.
 # v15 inserts a color_balance (SCNR green) step between crop and auto_bp_shift
@@ -148,6 +148,17 @@ nodes:
     inputs:
       image: crop.image
 
+  - id: color_calibrate
+    kind: color_calibrate
+    # Photometric color calibration against Gaia stars: SPCC through the
+    # DWARF 3 sensor and Astro filter curves when Gaia's spectra catalog is
+    # installed, PCC on the local plate-solving catalog otherwise. Fixes the
+    # white balance (the green cast, the background tint) from the stars
+    # themselves. Never fails the render: without a solve or a catalog it
+    # passes through with a warning.
+    inputs:
+      image: graxpert_bg.image
+
   - id: graxpert_denoise
     kind: graxpert
     # GraXpert AI denoise. Off by default. Strength 0.4-0.6 is the typical
@@ -159,7 +170,7 @@ nodes:
       mode: denoise
       strength: 0.5
     inputs:
-      image: graxpert_bg.image
+      image: color_calibrate.image
 
   - id: color_balance
     kind: color_balance

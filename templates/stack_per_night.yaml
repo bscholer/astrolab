@@ -1,5 +1,5 @@
 id: stack_per_night
-version: 2
+version: 3
 description: |
   Many nights of one target, at any mix of exposures: each night (catalog
   session) is calibrated, registered, and stacked on its own, then
@@ -130,6 +130,17 @@ nodes:
     inputs:
       image: crop.image
 
+  - id: color_calibrate
+    kind: color_calibrate
+    # Photometric color calibration against Gaia stars: SPCC through the
+    # DWARF 3 sensor and Astro filter curves when Gaia's spectra catalog is
+    # installed, PCC on the local plate-solving catalog otherwise. Fixes the
+    # white balance (the green cast, the background tint) from the stars
+    # themselves. Never fails the render: without a solve or a catalog it
+    # passes through with a warning.
+    inputs:
+      image: graxpert_bg.image
+
   - id: graxpert_denoise
     kind: graxpert
     # GraXpert AI denoise. Off by default. Strength 0.4-0.6 is the typical
@@ -141,7 +152,7 @@ nodes:
       mode: denoise
       strength: 0.5
     inputs:
-      image: graxpert_bg.image
+      image: color_calibrate.image
 
   - id: channel_map
     kind: channel_map

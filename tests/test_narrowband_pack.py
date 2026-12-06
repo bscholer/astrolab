@@ -42,7 +42,9 @@ def test_duo_template_splits_before_debayer_and_shares_finishing() -> None:
     assert nodes["color_balance"].params["enabled"] is False
     # Finishing node ids match, so a master's edits carry across the switch.
     # Framing is the early crop again (v4), on the sky: one crop step.
-    finishing = [n.id for n in plain.nodes if not n.per_session]
+    # Except color calibration: duo-band data has no broadband star colors to
+    # calibrate against (HOO colors it instead), so only the plain template has it.
+    finishing = [n.id for n in plain.nodes if not n.per_session and n.id != "color_calibrate"]
     duo_finishing = [n.id for n in duo.nodes if not n.per_session]
     assert duo_finishing == finishing
     assert [n.kind for n in duo.nodes].count("crop") == 1

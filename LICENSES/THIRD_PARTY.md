@@ -116,6 +116,21 @@ Thank you, Kevin.
 
 ---
 
+## Siril SPCC database
+
+**What astrolab uses it for:** Spectrophotometric color calibration (the
+`color_calibrate` node). Siril needs the camera sensor's and filter's spectral
+curves; astrolab vendors the few it uses under `catalogs/spcc/`.
+
+**Source:** https://gitlab.com/free-astro/siril-spcc-database  
+**License:** GNU General Public License v3 (GPLv3)
+
+`osc_filters/DWARFLAB_DWARF_3_Astro.json` is not in that database: astrolab
+digitized it from DWARFLAB's "D3 Astro Filter" graph. It is published under the
+same license so it can go upstream.
+
+---
+
 ## OpenNGC catalog
 
 **What astrolab uses it for:** Target name resolution and sky coordinate lookup.

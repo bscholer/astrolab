@@ -45,6 +45,7 @@ NODE_LAYOUT: dict[tuple[str, str | None], dict[str, str]] = {
     ("narrowband_pack", None): {"image": "image.fit"},
     ("calibrate", None): {"sequence": "sequence/"},
     ("color_balance", None): {"image": "image.fit"},
+    ("color_calibrate", None): {"image": "image.fit"},
     ("curves", None): {"image": "image.fit"},
     ("deconvolve", None): {"image": "image.fit"},
     ("selective_color", None): {"image": "image.fit"},

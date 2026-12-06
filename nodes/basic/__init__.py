@@ -3,6 +3,7 @@ from . import broadband_blend as _broadband_blend  # noqa: F401  registers on im
 from . import calibrate as _calibrate  # noqa: F401  registers on import
 from . import channel_map as _channel_map  # noqa: F401  registers on import
 from . import color_balance as _color_balance  # noqa: F401  registers on import
+from . import color_calibrate as _color_calibrate  # noqa: F401  registers on import
 from . import combine_stacks as _combine_stacks  # noqa: F401  registers on import
 from . import convert_lights as _convert_lights  # noqa: F401  registers on import
 from . import crop as _crop  # noqa: F401  registers on import
