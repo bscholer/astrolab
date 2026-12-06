@@ -8,6 +8,9 @@ stacked on its own (and cached), then this node joins the nights. The sub-stacks
 are plate-solved and reprojected onto the first one's grid (star matching if
 plate solving fails), then stacked with additive+scale normalization and noise
 weighting, so a long or 30 s night counts for more than a short or 15 s one.
+Mosaic panels are matched on the sky they share (overlap normalization) and
+feathered at their borders, so panels at different background levels do not
+leave a step at every edge.
 Rejection only runs with enough stacks to judge outliers; satellites and planes
 were already rejected within each night.
 
@@ -73,6 +76,23 @@ class CombineStacksParams(BaseModel):
         "footprint).",
         json_schema_extra={"hash_precision": 3, "ui_section": "advanced"},
     )
+    overlap_norm: bool = Field(
+        default=True,
+        description="Match the nights' brightness on the area they share rather than "
+        "over each whole image. Mosaic panels sit at different background levels "
+        "(sky glow, gradients, a different night), and matching on whole images "
+        "leaves a step at every panel edge. If Siril refuses (nights that do not "
+        "overlap), the combine falls back to whole-image matching.",
+        json_schema_extra={"ui_section": "advanced"},
+    )
+    feather: int = Field(
+        default=200,
+        ge=0,
+        le=2000,
+        description="Blend each night's border over this many pixels, so a panel "
+        "fades into its neighbour instead of ending in a hard line. 0 turns it off.",
+        json_schema_extra={"ui_section": "advanced"},
+    )
     framing: Literal["max", "min", "first"] = Field(
         default="max",
         description="Output frame: 'max' keeps the union of all nights, 'min' only the "
@@ -84,7 +104,7 @@ class CombineStacksParams(BaseModel):
 @register("combine_stacks")
 class CombineStacksNode(Node[CombineStacksParams]):
     id = "combine_stacks"
-    version = 6
+    version = 7
     tier = "keep"
     uses_siril = True
 
@@ -118,11 +138,18 @@ class CombineStacksNode(Node[CombineStacksParams]):
             (work / f"in{i:04d}x.fit").symlink_to(Path(ref.path).resolve())
 
         rejection = "w" if len(images) >= params.min_for_rejection else "n"
-        stack = (
+        base_stack = (
             f"stack r_night rej {rejection} 3 3 -norm=addscale -output_norm -rgb_equal"
             + ("" if params.weight == "none" else f" -weight={params.weight}")
-            + f" -out={quote(out_image.resolve())}"
         )
+        out_opt = f" -out={quote(out_image.resolve())}"
+        # Mosaic blending first, then plain: Siril may refuse overlap matching
+        # (nights that share no sky), and a plain combine beats no combine.
+        mosaic_opts = (" -maximize -overlap_norm" if params.overlap_norm else "") + (
+            f" -feather={params.feather}" if params.feather else ""
+        )
+        stacks = {"mosaic blending": base_stack + mosaic_opts + out_opt} if mosaic_opts else {}
+        stacks["plain"] = base_stack + out_opt
         aligners = {
             "plate solving": [
                 "seqplatesolve night -nocache -force",
@@ -134,25 +161,34 @@ class CombineStacksNode(Node[CombineStacksParams]):
             ],
         }
         errors: list[str] = []
+        done = False
         for name, align in aligners.items():
-            ctx.progress(0.1, f"combine_stacks: aligning {len(images)} stacks by {name}")
-            result = SirilRuntime().run(
-                [f"cd {quote(work.resolve())}", "link night", *align, stack],
-                working_dir=work,
-                on_log=make_progress_handler(ctx),
-                cancel=ctx.cancel,
-            )
-            if result.returncode == 0 and out_image.exists():
+            for blend, stack in stacks.items():
+                ctx.progress(
+                    0.1, f"combine_stacks: aligning {len(images)} stacks by {name} ({blend})"
+                )
+                result = SirilRuntime().run(
+                    [f"cd {quote(work.resolve())}", "link night", *align, stack],
+                    working_dir=work,
+                    on_log=make_progress_handler(ctx),
+                    cancel=ctx.cancel,
+                )
+                if result.returncode == 0 and out_image.exists():
+                    done = True
+                    break
+                errors.append(
+                    f"{name}, {blend}: siril exited {result.returncode}\n{result.stdout[-2000:]}"
+                )
+                for f in work.iterdir():
+                    if f.name.startswith("in") and f.is_symlink():
+                        continue
+                    if f.is_dir() and not f.is_symlink():
+                        shutil.rmtree(f, ignore_errors=True)
+                    else:
+                        f.unlink(missing_ok=True)
+            if done:
                 break
-            errors.append(f"{name}: siril exited {result.returncode}\n{result.stdout[-2000:]}")
-            for f in work.iterdir():
-                if f.name.startswith("in") and f.is_symlink():
-                    continue
-                if f.is_dir() and not f.is_symlink():
-                    shutil.rmtree(f, ignore_errors=True)
-                else:
-                    f.unlink(missing_ok=True)
-        else:
+        if not done:
             raise RuntimeError("combine_stacks: could not align the stacks\n" + "\n".join(errors))
 
         if params.min_coverage > 0:
