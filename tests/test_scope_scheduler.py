@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from astropy.time import Time
 
 from server import sky
+from server.coverage import TargetTime
 from server.scope_plan import Candidate
 from server.scope_scheduler import Scheduler
 from server.scope_service import ScopeServiceError
@@ -470,7 +471,7 @@ def test_time_shot_under_other_names_counts_where_it_covers():
     obs = FakeObserver()
     s = Scheduler(
         lambda: FakeClient(), lambda: LOC, lambda: [heart, soul], obs,
-        clock=lambda: NIGHT, sky_credit=lambda c, _f: credit[c.name],
+        clock=lambda: NIGHT, library=lambda c, _f, _s: TargetTime(credit[c.name], 0.0, 0.0),
     )
     s.enabled = True
     s.tick()
@@ -479,12 +480,12 @@ def test_time_shot_under_other_names_counts_where_it_covers():
 
 
 def test_a_broken_sky_lookup_falls_back_to_time_by_name():
-    def broken(_c, _f):
+    def broken(_c, _f, _s):
         raise RuntimeError("db gone")
 
     obs = FakeObserver()
     s = Scheduler(lambda: FakeClient(), lambda: LOC, lambda: [_target("a")], obs,
-                  clock=lambda: NIGHT, sky_credit=broken)
+                  clock=lambda: NIGHT, library=broken)
     s.enabled = True
     s.tick()
     assert obs.started == ["a"]
@@ -500,7 +501,7 @@ def test_time_under_other_names_counts_towards_the_goal_and_shows():
     obs = FakeObserver()
     s = Scheduler(
         lambda: FakeClient(), lambda: LOC, lambda: [heart, soul], obs,
-        clock=lambda: NIGHT, sky_credit=lambda c, _f: credit[c.name],
+        clock=lambda: NIGHT, library=lambda c, _f, _s: TargetTime(credit[c.name], 0.0, 0.0),
     )
     s.enabled = True
     assert s._goal_reached() == {heart.name}
@@ -522,7 +523,7 @@ def test_a_restart_mid_capture_does_not_credit_the_running_job_again():
     assert s._integrated["a"] == 130 * 15
 
 
-def test_sky_credit_asks_for_the_filter_the_target_shoots_with():
+def test_the_library_is_asked_for_the_filter_the_target_shoots_with():
     """A duo-band panel over hours of astro nights still needs its own hours:
     the scheduler asks for time through its filter only."""
     up = _target("x")
@@ -530,14 +531,60 @@ def test_sky_credit_asks_for_the_filter_the_target_shoots_with():
     galaxy = Candidate("M 33", up.ra_deg, up.dec_deg, object_type="Galaxy", goal_hours=3)
     asked = {}
 
-    def credit(c, filt):
+    def credit(c, filt, _since):
         asked[c.name] = filt
-        return 6.6 * 3600 if filt == "astro" else 0.0
+        return TargetTime(6.6 * 3600 if filt == "astro" else 0.0, 0.0, 0.0)
 
     s = Scheduler(lambda: FakeClient(), lambda: LOC, lambda: [panel, galaxy], FakeObserver(),
-                  clock=lambda: NIGHT, sky_credit=credit)
+                  clock=lambda: NIGHT, library=credit)
     assert s._goal_reached() == {galaxy.name}
     assert asked == {panel.name: "duo", galaxy.name: "astro"}
+
+
+def test_the_library_is_the_record_and_the_tally_only_bridges_tonight():
+    """Frames shot tonight count at once; once the mirror has copied them the
+    library's number takes over, and they don't count twice."""
+    from datetime import timedelta
+
+    now = [NIGHT]
+    lib = {"usable": 4 * 3600.0, "since": 0.0, "rejected": 1800.0}
+    asked_since = []
+
+    def library(c, _f, since):
+        asked_since.append(since)
+        return TargetTime(lib["usable"], lib["since"], lib["rejected"])
+
+    saved = {}
+    s = Scheduler(
+        lambda: FakeClient(), lambda: LOC, lambda: [Candidate("a", 0, 0, exposure_s=30)],
+        FakeObserver(), clock=lambda: now[0], library=library,
+        load_progress=lambda: {"a": 99 * 3600.0},  # an old all-time tally: dropped
+        save_progress=saved.update,
+    )
+    assert s._time_on([Candidate("a", 0, 0)]) == {"a": 4 * 3600.0}
+    s._account("a", {"id": "j0", "captured": 0, "failed": 0})
+    s._account("a", {"id": "j1", "captured": 100, "failed": 0})
+    assert s._time_on([Candidate("a", 0, 0)]) == {"a": 4 * 3600.0 + 100 * 30}
+    assert asked_since[-1] == NIGHT.timestamp()
+    assert saved == {"night_start": NIGHT.timestamp(), "shot": {"a": 100 * 30.0}}
+    # The mirror copies 60 of tonight's frames.
+    lib.update(usable=4 * 3600.0 + 60 * 30, since=60 * 30.0)
+    assert s._time_on([Candidate("a", 0, 0)]) == {"a": 4 * 3600.0 + 100 * 30}
+    assert s.snapshot()["rejected_s"] == {"a": 1800.0}
+    # Next day the tally is stale: the library alone counts.
+    now[0] = NIGHT + timedelta(hours=15)
+    lib.update(usable=4 * 3600.0 + 100 * 30, since=0.0)
+    assert s._time_on([Candidate("a", 0, 0)]) == {"a": 4 * 3600.0 + 100 * 30}
+    assert s._integrated == {}
+
+
+def test_a_saved_tally_survives_a_restart_within_the_night():
+    s = Scheduler(
+        lambda: FakeClient(), lambda: LOC, lambda: [Candidate("a", 0, 0)], FakeObserver(),
+        clock=lambda: NIGHT, library=lambda c, f, since: TargetTime(0.0, 0.0, 0.0),
+        load_progress=lambda: {"night_start": NIGHT.timestamp() - 3600, "shot": {"a": 600.0}},
+    )
+    assert s._time_on([Candidate("a", 0, 0)]) == {"a": 600.0}
 
 
 def test_the_skyline_and_learned_patches_both_block():

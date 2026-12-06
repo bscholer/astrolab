@@ -951,10 +951,14 @@ export interface ScopeState {
     state: string;
     target?: string;
     reason?: string;
+    // The scheduler's own tally of tonight, for frames the mirror hasn't
+    // copied yet. time_on_s is what to show.
     integrated_s?: Record<string, number>;
-    // Seconds per target counting kept sessions shot under other names that
-    // cover it (a mosaic panel over earlier Heart nights).
+    // Usable seconds per target: the library's (its own sessions and others
+    // covering it, through its filter) plus tonight's frames not copied yet.
     time_on_s?: Record<string, number>;
+    // Seconds of the target's own frames the scope rejected and triage didn't rescue.
+    rejected_s?: Record<string, number>;
   };
   targets?: ScopeAutoTarget[];
   alert_url_set?: boolean;

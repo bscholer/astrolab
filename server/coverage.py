@@ -148,29 +148,69 @@ def filter_kind(name: str | None) -> str | None:
 
 @dataclass(frozen=True)
 class ShotSession:
-    footprint: Footprint
+    footprint: Footprint | None
+    """None when the frames carry no position."""
     target: str
     usable_s: float
+    """Good and rescued frames times the exposure, the curator's rule."""
     filter: str | None = None
     """The session's filter_kind."""
+    rejected_s: float = 0.0
+    """Frames the scope saved as failed and triage hasn't rescued."""
+    usable_since_s: float = 0.0
+    """Usable seconds of frames that reached disk at or after `since`."""
 
 
-def kept_sessions(conn: sqlite3.Connection) -> list[ShotSession]:
-    """Every kept session with a position, with its kept exposure time."""
+def shot_sessions(conn: sqlite3.Connection, since: float | None = None) -> list[ShotSession]:
+    """What the library holds, session by session: the one record of time on
+    the sky. Sessions the curator scrapped are gone; sessions it hasn't judged
+    yet count, as their good frames are on disk. `since` (epoch seconds) also
+    counts the usable time of frames copied in from then on, so the scheduler
+    can tell its own tally of tonight from what the mirror has delivered."""
     feet = footprints(conn)
-    if not feet:
-        return []
-    out = []
-    for sid, target, usable, filt in conn.execute(
+    meta: dict[int, tuple[str, str | None, float]] = {}
+    for sid, target, filt, exptime in conn.execute(
         """
-        SELECT s.id, t.name, v.usable_s, s.filter
+        SELECT s.id, t.name, s.filter, s.exptime
         FROM sessions s
         JOIN targets t ON t.id = s.target_id
-        JOIN session_verdicts v ON v.session_id = s.id AND v.verdict = 'keep'
+        LEFT JOIN session_verdicts v ON v.session_id = s.id
+        WHERE v.verdict IS NULL OR v.verdict = 'keep'
         """
     ):
-        if sid in feet and usable:
-            out.append(ShotSession(feet[sid], target, float(usable), filter_kind(filt)))
+        meta[sid] = (target, filter_kind(filt), float(exptime or 0.0))
+    good: dict[int, int] = {}
+    bad: dict[int, int] = {}
+    fresh: dict[int, int] = {}
+    for sid, quality, rescued, mtime in conn.execute(
+        """
+        SELECT sf.session_id, f.quality, f.rescued, f.mtime
+        FROM session_frames sf JOIN frames f ON f.id = sf.frame_id
+        WHERE f.image_type = 'LIGHT'
+        """
+    ):
+        if sid not in meta:
+            continue
+        if quality != "failed" or rescued == 1:
+            good[sid] = good.get(sid, 0) + 1
+            if since is not None and (mtime or 0.0) >= since:
+                fresh[sid] = fresh.get(sid, 0) + 1
+        else:
+            bad[sid] = bad.get(sid, 0) + 1
+    out = []
+    for sid, (target, filt, exptime) in meta.items():
+        if not exptime or (sid not in good and sid not in bad):
+            continue
+        out.append(
+            ShotSession(
+                feet.get(sid),
+                target,
+                good.get(sid, 0) * exptime,
+                filt,
+                bad.get(sid, 0) * exptime,
+                fresh.get(sid, 0) * exptime,
+            )
+        )
     return out
 
 
@@ -181,7 +221,7 @@ def shot_at(
     skip_target: str | None = None,
     filter_name: str | None = None,
 ) -> float:
-    """Kept seconds of every session whose frames cover this point, whatever
+    """Usable seconds of every session whose frames cover this point, whatever
     target they were shot under: a Heart and Soul mosaic panel counts for the
     Heart if it covers the Heart. `skip_target` leaves out one target's own
     sessions, for callers that count those another way. With `filter_name`,
@@ -192,8 +232,34 @@ def shot_at(
         s.usable_s
         for s in sessions
         if s.target != skip_target
+        and s.footprint is not None
         and (kind is None or s.filter == kind)
         and contains(s.footprint, ra_deg, dec_deg)
+    )
+
+
+@dataclass(frozen=True)
+class TargetTime:
+    usable_s: float
+    """Its own sessions plus other sessions covering it, through its filter."""
+    usable_since_s: float
+    """The part of its own sessions' usable time that reached disk since `since`."""
+    rejected_s: float
+    """Its own sessions' frames the scope rejected and triage didn't rescue."""
+
+
+def target_time(
+    sessions: list[ShotSession], name: str, ra_deg: float, dec_deg: float, filter_name: str | None
+) -> TargetTime:
+    """A plan target's time in the library: what goals, the plan and the
+    scheduler's choice of target all go by."""
+    kind = filter_kind(filter_name) if filter_name else None
+    own = [s for s in sessions if s.target == name and (kind is None or s.filter == kind)]
+    return TargetTime(
+        sum(s.usable_s for s in own)
+        + shot_at(sessions, ra_deg, dec_deg, skip_target=name, filter_name=filter_name),
+        sum(s.usable_since_s for s in own),
+        sum(s.rejected_s for s in own),
     )
 
 

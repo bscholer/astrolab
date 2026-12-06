@@ -3925,27 +3925,25 @@ scope_scheduler = Scheduler(
     skymap=scope_skymap,
     skyline=lambda: _skyline(),
     rescue_share=lambda target: _live_rescue_share(target),
-    sky_credit=lambda c, filt: _sky_credit(c, filt),
+    library=lambda c, filt, since: _library_time(c, filt, since),
 )
 
-_SKY_CREDIT_S = 600
-_sky_credit_cache: dict[str, Any] = {"at": -_SKY_CREDIT_S, "sessions": []}
+_LIBRARY_TTL_S = 120
+_library_cache: dict[str, Any] = {"at": -_LIBRARY_TTL_S, "since": None, "sessions": []}
 
 
-def _sky_credit(c: Candidate, filter_name: str | None) -> float:
-    """Kept seconds over a target through its filter from sessions shot under
-    other names. Its own sessions are what the scheduler already credits by name."""
-    if time.monotonic() - _sky_credit_cache["at"] > _SKY_CREDIT_S:
+def _library_time(
+    c: Candidate, filter_name: str | None, since: float | None
+) -> coverage.TargetTime:
+    """A plan target's time in the library through its filter: its own
+    sessions and others covering it. Read every couple of minutes; the
+    scheduler's tally of tonight covers the gap."""
+    cache = _library_cache
+    if time.monotonic() - cache["at"] > _LIBRARY_TTL_S or cache["since"] != since:
         with _db() as conn:
-            _sky_credit_cache["sessions"] = coverage.kept_sessions(conn)
-        _sky_credit_cache["at"] = time.monotonic()
-    return coverage.shot_at(
-        _sky_credit_cache["sessions"],
-        c.ra_deg,
-        c.dec_deg,
-        skip_target=c.name,
-        filter_name=filter_name,
-    )
+            cache["sessions"] = coverage.shot_sessions(conn, since)
+        cache["at"], cache["since"] = time.monotonic(), since
+    return coverage.target_time(cache["sessions"], c.name, c.ra_deg, c.dec_deg, filter_name)
 
 
 def _live_rescue_share(target: str) -> float | None:
@@ -5059,7 +5057,7 @@ def get_tonight(
             "last_session_at": row["last_session_at"],
         }
 
-    shot = coverage.kept_sessions(conn)
+    shot = coverage.shot_sessions(conn)
     image_versions = {
         r["canonical"]: r["updated_at"]
         for r in conn.execute("SELECT canonical, updated_at FROM target_images").fetchall()

@@ -90,6 +90,13 @@
     return sched?.time_on_s?.[name] ?? sched?.integrated_s?.[name] ?? 0;
   }
 
+  /** Hover text: usable and rejected time, from the library. */
+  function timeTitle(name: string): string {
+    const rejected = sched?.rejected_s?.[name] ?? 0;
+    const base = `${fmtHours(timeOn(name))} usable, counting every session over it through the same filter`;
+    return rejected > 0 ? `${base}; ${fmtHours(rejected)} of its frames were rejected` : base;
+  }
+
   function panelNumber(t: ScopeAutoTarget): string {
     return (t.name.split(' panel ')[1] ?? '').split(' of ')[0];
   }
@@ -171,9 +178,9 @@
             {#if row.panels}
               {#if t.goal_hours}<span class="muted small">goal {fmtHours(t.goal_hours * 3600)} each</span>{/if}
             {:else if t.goal_hours}
-              <span class="muted small">{fmtHours(timeOn(t.name))} / {fmtHours(t.goal_hours * 3600)}</span>
+              <span class="muted small" title={timeTitle(t.name)}>{fmtHours(timeOn(t.name))} / {fmtHours(t.goal_hours * 3600)}</span>
             {:else if timeOn(t.name)}
-              <span class="muted small">{fmtHours(timeOn(t.name))}</span>
+              <span class="muted small" title={timeTitle(t.name)}>{fmtHours(timeOn(t.name))}</span>
             {/if}
           </span>
           {#if running}
@@ -241,7 +248,7 @@
                   class="panel"
                   class:done
                   class:now={obs?.target === p.name}
-                  title="{p.name}: {fmtHours(timeOn(p.name))}, counting every kept session over it through the same filter"
+                  title="{p.name}: {timeTitle(p.name)}"
                 >
                   {panelNumber(p)}<span class="ptime">{fmtHours(timeOn(p.name))}</span>
                 </span>

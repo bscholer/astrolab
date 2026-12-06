@@ -191,7 +191,7 @@ def test_time_counts_wherever_the_frames_cover(tmp_path: Path) -> None:
         # A Heart and Soul panel whose frame reaches over the Heart's centre.
         shoot(db, 2, "Heart and Soul panel 2 of 2", 40.0, 61.2, "2026-11-13T20:00:00", frames=60)
         shoot(db, 3, "NGC 7000", 314.7, 44.3, "2026-11-13T23:00:00")
-        sessions = coverage.kept_sessions(db)
+        sessions = coverage.shot_sessions(db)
     heart = coverage.shot_at(sessions, 38.2, 61.45)
     assert heart == 120 * 30 + 60 * 30
     # Its own sessions left out, as the scheduler counts those by name.

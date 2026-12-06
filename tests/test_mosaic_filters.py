@@ -34,11 +34,37 @@ def test_only_the_same_filter_counts_over_a_panel(tmp_path: Path) -> None:
         shoot(db, 1, "IC 1805", 38.19, 61.45, "2025-10-07T22:00:00", frames=793, filt="Astro")
         # This year's duo-band panel 4, a row below.
         shoot(db, 2, "IC 1805 panel 4 of 4", *P4, "2026-12-01T21:00:00", frames=252, exptime=15.0)
-        sessions = coverage.kept_sessions(db)
+        sessions = coverage.shot_sessions(db)
     assert coverage.shot_at(sessions, *P2) == 793 * 30
     assert coverage.shot_at(sessions, *P2, skip_target="IC 1805 panel 2 of 4", filter_name="duo") == 0
     assert coverage.shot_at(sessions, *P2, filter_name="astro") == 793 * 30
     assert coverage.shot_at(sessions, *P4, filter_name="duo") == 252 * 15
+
+
+def test_the_library_counts_good_and_rescued_frames_not_scrap(tmp_path: Path) -> None:
+    """One rule for usable time, the curator's: good frames plus rescued ones.
+    A session not judged yet counts; a scrapped one is gone."""
+    with open_db(tmp_path / "c.sqlite") as db:
+        shoot(db, 1, "IC 1805 panel 4 of 4", *P4, "2026-12-01T19:00:00", frames=60, exptime=15.0,
+              end_mtime=1000.0)
+        shoot(db, 2, "IC 1805 panel 4 of 4", *P4, "2026-12-02T19:00:00", frames=40, exptime=15.0,
+              verdict=None, end_mtime=5000.0)
+        shoot(db, 3, "IC 1805 panel 4 of 4", *P4, "2026-12-03T19:00:00", frames=40, exptime=15.0,
+              verdict="scrap")
+        with db:
+            ids = [r[0] for r in db.execute(
+                "SELECT frame_id FROM session_frames WHERE session_id = 1 ORDER BY frame_id")]
+            # The scope failed 20 frames; triage rescued 5 of them.
+            db.execute(f"UPDATE frames SET quality = 'failed' WHERE id IN ({','.join(map(str, ids[:20]))})")
+            db.execute(f"UPDATE frames SET rescued = 1 WHERE id IN ({','.join(map(str, ids[:5]))})")
+        sessions = coverage.shot_sessions(db, since=2000.0)
+    t = coverage.target_time(sessions, "IC 1805 panel 4 of 4", *P4, "duo")
+    assert t.usable_s == (45 + 40) * 15
+    assert t.rejected_s == 15 * 15
+    # Only session 2's frames reached disk after `since`.
+    assert t.usable_since_s == 40 * 15
+    # Through another filter, nothing.
+    assert coverage.target_time(sessions, "IC 1805 panel 4 of 4", *P4, "astro").usable_s == 0
 
 
 def test_a_panel_resolves_to_its_mosaic_and_never_merges(tmp_path: Path) -> None:

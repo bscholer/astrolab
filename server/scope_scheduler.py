@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from astropy.coordinates import EarthLocation
 
 from server import scope_plan, sky
+from server.coverage import TargetTime
 from server.pano_sky import Skyline
 from server.scope_observe import Observer
 from server.scope_plan import Candidate
@@ -28,6 +29,9 @@ RESCUE_EVERY_S = 5 * 60
 """How often to ask triage what share of the current target's failed frames are fine."""
 RESCUE_KEEPS = 0.5
 """At least this share rescued and a rejection streak doesn't make us leave."""
+TALLY_NIGHT_S = 14 * 3600
+"""The scheduler's own tally covers one night: frames the library doesn't have
+yet. A tally older than this belongs to a night the mirror has long delivered."""
 SKIP_AFTER_FAIL_S = 30 * 60
 SKIP_AFTER_ERROR_S = 15 * 60
 SKY_WAIT_S = 5 * 60
@@ -54,11 +58,11 @@ class Scheduler:
         interval_s: float = 60.0,
         notify: Callable[[str, str], None] | None = None,
         get_warning: Callable[[], str | None] | None = None,
-        load_progress: Callable[[], dict[str, float]] | None = None,
-        save_progress: Callable[[dict[str, float]], None] | None = None,
+        load_progress: Callable[[], dict] | None = None,
+        save_progress: Callable[[dict], None] | None = None,
         skymap: SkyMap | None = None,
         rescue_share: Callable[[str], float | None] | None = None,
-        sky_credit: Callable[[Candidate, str], float] | None = None,
+        library: Callable[[Candidate, str, float | None], TargetTime] | None = None,
         skyline: Callable[[], Skyline | None] | None = None,
     ) -> None:
         """rescue_share(target) is the share of the target's recent failed frames
@@ -66,15 +70,20 @@ class Scheduler:
         flags many usable frames as failed; this corrects the rejection streak,
         the credited integration time and what the sky map learns.
 
-        sky_credit(target, filter) is the kept time other targets' sessions
-        through that filter put over the target (mosaic panels and the like)."""
+        library(target, filter, since) is the target's time in the library
+        (server/coverage.py target_time): its own sessions and others covering
+        it, through its filter. It is the record. The scheduler's own tally only
+        bridges tonight's frames the mirror hasn't copied yet: from `since`, the
+        night's first credited frame, the library's own new time is taken off
+        the tally. Without a library (the simulator) the tally is all there is
+        and runs across nights."""
         self._get_client = get_client
         self._get_site = get_site
         self._get_targets = get_targets
         self._observer = observer
         self._skymap = skymap
         self._rescue_share = rescue_share
-        self._sky_credit = sky_credit
+        self._library = library
         self._skyline = skyline or (lambda: None)
         self._capture_options: dict | None = None  # what the connected scope model accepts
         self._rescue: dict[str, tuple[float, float]] = {}
@@ -92,6 +101,7 @@ class Scheduler:
         self._save_progress = save_progress or (lambda _p: None)
         self._load_progress = load_progress or dict
         self._loaded: dict[str, float] | None = None
+        self._night_start: float | None = None
         self.enabled = False
         self._lock = threading.Lock()
         self._skip: dict[str, float] = {}
@@ -111,19 +121,43 @@ class Scheduler:
 
     @property
     def _integrated(self) -> dict[str, float]:
+        """Seconds credited per target: tonight's with a library, else all-time."""
         if self._loaded is None:
-            self._loaded = dict(self._load_progress())
+            raw = dict(self._load_progress() or {})
+            if self._library is None:
+                self._loaded = {k: v for k, v in raw.items() if isinstance(v, (int, float))}
+            elif isinstance(raw.get("shot"), dict):
+                self._loaded = dict(raw["shot"])
+                self._night_start = raw.get("night_start")
+            else:
+                # An all-time tally from before the library was the record: the
+                # library has all of it.
+                self._loaded = {}
+        if (
+            self._library is not None
+            and self._night_start is not None
+            and self._clock().timestamp() - self._night_start > TALLY_NIGHT_S
+        ):
+            self._loaded.clear()
+            self._night_start = None
         return self._loaded
 
+    def _save(self) -> None:
+        if self._library is None:
+            self._save_progress(dict(self._integrated))
+        else:
+            self._save_progress({"night_start": self._night_start, "shot": dict(self._integrated)})
+
     def snapshot(self) -> dict:
-        time_on = self._time_on(self._get_targets())
+        times = self._times(self._get_targets())
         with self._lock:
             return {
                 **self.state,
                 "enabled": self.enabled,
                 "skipped": sorted(self._active_skips()),
                 "integrated_s": dict(self._integrated),
-                "time_on_s": time_on,
+                "time_on_s": {k: v[0] for k, v in times.items()},
+                "rejected_s": {k: v[1] for k, v in times.items()},
             }
 
     def _set(self, **kw) -> None:
@@ -333,27 +367,41 @@ class Scheduler:
         exposure = scope_plan.capture_settings(cand, self._capture_options).exposure_s
         self._last_frame_at = self.mono()
         self._stuck_alerted = False
-        self._integrated[cand.name] = self._integrated.get(cand.name, 0.0) + frames * exposure
-        self._save_progress(dict(self._integrated))
+        tally = self._integrated
+        if self._library is not None and self._night_start is None:
+            self._night_start = self._clock().timestamp()
+        tally[cand.name] = tally.get(cand.name, 0.0) + frames * exposure
+        self._save()
 
-    def _time_on(self, targets: list[Candidate]) -> dict[str, float]:
-        """Seconds each target already has: what this scheduler shot under its
-        name, plus kept time through the same filter from other sessions whose
-        frames cover it (a mosaic panel over the Heart counts for the Heart, and
-        the other way round), so the night goes where the stack is thinnest."""
+    def _times(self, targets: list[Candidate]) -> dict[str, tuple[float, float]]:
+        """(usable, rejected) seconds per target. Usable is the library's time
+        through the target's filter, its own sessions and others covering it (a
+        mosaic panel over the Heart counts for the Heart, and the other way
+        round), plus tonight's frames the mirror hasn't copied yet. The night
+        goes where the stack is thinnest."""
+        tally = self._integrated
         out = {}
         for c in targets:
-            extra = 0.0
-            if self._sky_credit is not None:
-                try:
-                    # Only time through the filter the target shoots with: astro
-                    # nights over a duo-band panel can't go in its stack.
-                    filt = scope_plan.capture_settings(c, self._capture_options).filter
-                    extra = self._sky_credit(c, filt)
-                except Exception:
-                    log.warning("could not look up time shot over %s", c.name, exc_info=True)
-            out[c.name] = self._integrated.get(c.name, 0.0) + extra
+            shot = tally.get(c.name, 0.0)
+            if self._library is None:
+                out[c.name] = (shot, 0.0)
+                continue
+            try:
+                # Only time through the filter the target shoots with: astro
+                # nights over a duo-band panel can't go in its stack.
+                filt = scope_plan.capture_settings(c, self._capture_options).filter
+                lib = self._library(c, filt, self._night_start)
+            except Exception:
+                log.warning("could not look up %s in the library", c.name, exc_info=True)
+                out[c.name] = (shot, 0.0)
+                continue
+            # Tonight's tally, less what of it has reached the library.
+            pending = max(0.0, shot - lib.usable_since_s)
+            out[c.name] = (lib.usable_s + pending, lib.rejected_s)
         return out
+
+    def _time_on(self, targets: list[Candidate]) -> dict[str, float]:
+        return {k: v[0] for k, v in self._times(targets).items()}
 
     def _goal_reached(self) -> set[str]:
         """Targets with their goal in hand, counting time shot under other names
