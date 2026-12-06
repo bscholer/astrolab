@@ -42,6 +42,25 @@ def test_drops_overrides_for_removed_nodes():
     assert "b" in dropped[0]
 
 
+def test_keeps_per_session_overrides():
+    """A night's own copy of a node ("a@25") keeps its overrides: they hold the
+    night's chosen darks, and dropping them re-ran every night from raw frames."""
+    clear_migrations()
+    new = _template(2, ["a", "b"])
+    overrides = {"a@25": {"target_size_px": 256}, "a@29": {"target_size_px": 300, "gone": 1}}
+    out, dropped = migrate_param_overrides(new, old_version=1, overrides=overrides)
+    assert out == {"a@25": {"target_size_px": 256}, "a@29": {"target_size_px": 300}}
+    assert dropped == ["a@29.gone: param removed in v2"]
+
+
+def test_drops_per_session_overrides_of_removed_nodes():
+    clear_migrations()
+    new = _template(2, ["b"])
+    out, dropped = migrate_param_overrides(new, old_version=1, overrides={"a@25": {"target_size_px": 1}})
+    assert out == {}
+    assert dropped == ["a@25: node removed in v2"]
+
+
 def test_drops_overrides_for_removed_param_keys():
     clear_migrations()
     new = _template(2, ["a"])

@@ -67,7 +67,10 @@ def migrate_param_overrides(
     survived: dict[str, dict[str, Any]] = {}
     dropped: list[str] = []
     for node_id, params in overrides.items():
-        spec = nodes_by_id.get(node_id)
+        # A per-session copy ("calibrate@25", a night's own darks) belongs to
+        # its template node ("calibrate"). Matching the full id dropped every
+        # night's overrides on upgrade, which re-ran every night from raw frames.
+        spec = nodes_by_id.get(node_id.split("@", 1)[0])
         if spec is None:
             dropped.append(f"{node_id}: node removed in v{new_template.version}")
             continue
