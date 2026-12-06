@@ -125,7 +125,8 @@ def test_nights_join_one_master(tmp_path: Path, _fake_build) -> None:
         assert p.name == "NGC 1499"
         assert p.source_session_ids == ["1", "2"]
         # California is a nebula shot duo-band: the recipe rides on the first render.
-        assert p.overrides["stretch"] == {"method": "auto"}
+        assert p.overrides["stretch"] == {"target_bg": 0.14, "shadows_clip": -3.5}
+        assert p.overrides["graxpert_denoise"] == {"enabled": True, "strength": 1.0}
         # Duo-band: the split template, which has HOO on and SCNR off itself.
         assert p.template.id == "stack_per_night_duo"
         assert "color_balance" not in p.overrides
@@ -169,7 +170,8 @@ def test_old_targets_and_filters(tmp_path: Path) -> None:
         names = sorted(p.name for p in projects.records.values())
         assert names == ["M 33", "M 33 (HaOIII)"]
         astro = next(p for p in projects.records.values() if p.name == "M 33")
-        assert astro.overrides["stretch"] == {"method": "auto"}
+        assert astro.overrides["stretch"] == {"method": "auto", "saturation": 1.3}
+        assert astro.overrides["starnet_extract"] == {"enabled": True}
         assert "color_balance" not in astro.overrides
 
 
@@ -441,3 +443,24 @@ def test_trim_keeps_the_strongest_nights_footprint(tmp_path: Path) -> None:
     mask_low_coverage(out, min(0.7, 0.95 * top), cov)
     kept = fits.getdata(out)
     assert (kept[:, 500] != 0).mean() > 0.9  # nearly the full height survives
+
+
+def test_every_recipe_value_names_a_real_param() -> None:
+    """A recipe is applied as param overrides; a misspelt node or param would
+    be dropped silently by the template migration or rejected by the job."""
+    import nodes.basic  # noqa: F401  registers node kinds
+    from server.masters import template_for
+    from server.registry import lookup
+    from server.templates import load_template
+
+    for object_type in ("Galaxy", "H II Region", "Reflection Nebula", "Open Cluster", None):
+        for filt in ("Astro", "HaOIII"):
+            recipe = recipe_for(object_type, filt)
+            template = load_template(template_for(filt))
+            nodes = {n.id: n for n in template.nodes}
+            for node_id, params in recipe.overrides.items():
+                assert node_id in nodes, (recipe.id, node_id)
+                schema = lookup(nodes[node_id].kind, nodes[node_id].variant).params_schema
+                for key, value in params.items():
+                    assert key in schema.model_fields, (recipe.id, node_id, key)
+                    schema.model_validate({**nodes[node_id].params, key: value})
