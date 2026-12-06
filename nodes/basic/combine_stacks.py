@@ -8,9 +8,12 @@ stacked on its own (and cached), then this node joins the nights. The sub-stacks
 are plate-solved and reprojected onto the first one's grid (star matching if
 plate solving fails), then stacked with additive+scale normalization and noise
 weighting, so a long or 30 s night counts for more than a short or 15 s one.
-Mosaic panels are matched on the sky they share (overlap normalization) and
-feathered at their borders, so panels at different background levels do not
-leave a step at every edge.
+Nights are matched on the sky they share (overlap normalization). When they
+form a mosaic (one night covers well under the whole frame) they are blended
+by nodes/basic/_mosaic.py instead: levels matched panel by panel and borders
+feathered, so panels at different background levels do not leave a step at
+every edge. Alignment and stacking are separate runs so the mosaic check can
+look at the registered nights in between.
 Rejection only runs with enough stacks to judge outliers; satellites and planes
 were already rejected within each night.
 
@@ -34,6 +37,7 @@ from pydantic import BaseModel, Field
 
 from nodes._seq_runner import image_ref, quote
 from nodes.base import Node
+from nodes.basic import _mosaic as mosaic
 from nodes.basic.starsize import fwhm_of_file, sharp_enough
 from server.models import Ref, RunContext
 from server.ports import PortType
@@ -89,8 +93,10 @@ class CombineStacksParams(BaseModel):
         default=200,
         ge=0,
         le=2000,
-        description="Blend each night's border over this many pixels, so a panel "
-        "fades into its neighbour instead of ending in a hard line. 0 turns it off.",
+        description="For a mosaic, blend each night's border over this many pixels, "
+        "so a panel fades into its neighbour instead of ending in a hard line "
+        "(astrolab's own blend, nodes/basic/_mosaic.py). Nights of one field go "
+        "through Siril's stack instead. 0 always uses Siril's stack.",
         json_schema_extra={"ui_section": "advanced"},
     )
     framing: Literal["max", "min", "first"] = Field(
@@ -104,13 +110,22 @@ class CombineStacksParams(BaseModel):
 @register("combine_stacks")
 class CombineStacksNode(Node[CombineStacksParams]):
     id = "combine_stacks"
-    version = 7
+    version = 10
     tier = "keep"
     uses_siril = True
 
     inputs = {"images": PortType.IMAGE_FITS_LIST}
     outputs = {"image": PortType.IMAGE_FITS}
     params_schema = CombineStacksParams
+
+    @staticmethod
+    def _siril(work: Path, lines: list[str], ctx: RunContext):
+        return SirilRuntime().run(
+            [f"cd {quote(work.resolve())}", *lines],
+            working_dir=work,
+            on_log=make_progress_handler(ctx),
+            cancel=ctx.cancel,
+        )
 
     def run(
         self,
@@ -143,13 +158,6 @@ class CombineStacksNode(Node[CombineStacksParams]):
             + ("" if params.weight == "none" else f" -weight={params.weight}")
         )
         out_opt = f" -out={quote(out_image.resolve())}"
-        # Mosaic blending first, then plain: Siril may refuse overlap matching
-        # (nights that share no sky), and a plain combine beats no combine.
-        mosaic_opts = (" -maximize -overlap_norm" if params.overlap_norm else "") + (
-            f" -feather={params.feather}" if params.feather else ""
-        )
-        stacks = {"mosaic blending": base_stack + mosaic_opts + out_opt} if mosaic_opts else {}
-        stacks["plain"] = base_stack + out_opt
         aligners = {
             "plate solving": [
                 "seqplatesolve night -nocache -force",
@@ -163,31 +171,53 @@ class CombineStacksNode(Node[CombineStacksParams]):
         errors: list[str] = []
         done = False
         for name, align in aligners.items():
-            for blend, stack in stacks.items():
+            ctx.progress(0.1, f"combine_stacks: aligning {len(images)} stacks by {name}")
+            result = self._siril(work, ["link night", *align], ctx)
+            if result.returncode != 0 or not list(work.glob("r_night_*.fit*")):
+                errors.append(f"{name}: siril exited {result.returncode}\n{result.stdout[-2000:]}")
+                _clear(work)
+                continue
+            lay = mosaic.layout(work)
+            share = mosaic.share(lay) if lay is not None else None
+            if share is not None:
+                kind = "a mosaic" if share < MOSAIC_SHARE else "one field"
                 ctx.progress(
-                    0.1, f"combine_stacks: aligning {len(images)} stacks by {name} ({blend})"
+                    0.6,
+                    f"combine_stacks: {kind} (the smallest night covers {share:.0%} of the frame)",
                 )
-                result = SirilRuntime().run(
-                    [f"cd {quote(work.resolve())}", "link night", *align, stack],
-                    working_dir=work,
-                    on_log=make_progress_handler(ctx),
-                    cancel=ctx.cancel,
-                )
+            if lay is not None and share is not None and share < MOSAIC_SHARE and params.feather:
+                try:
+                    notes = mosaic.blend(
+                        lay, out_image, params.feather,
+                        lambda f, m: ctx.progress(0.6 + 0.3 * f, f"combine_stacks: {m}"),
+                    )
+                    for note in notes:
+                        ctx.warn("partial", f"combine_stacks: {note}")
+                    done = True
+                    break
+                except Exception as exc:  # fall back to Siril's stack
+                    errors.append(f"{name}, mosaic blend: {type(exc).__name__}: {exc}")
+                    out_image.unlink(missing_ok=True)
+            # Overlap matching first, then plain: Siril may refuse overlap
+            # matching (nights that share no sky), and a plain combine beats
+            # no combine. Never Siril's -feather: near a night's border it
+            # scaled star cores 2-5x, which StarNet turned into ringed halos.
+            blend = " -maximize -overlap_norm" if params.overlap_norm else ""
+            stacks = {"overlap matching": base_stack + blend + out_opt} if blend else {}
+            stacks["plain"] = base_stack + out_opt
+            for how, stack in stacks.items():
+                ctx.progress(0.7, f"combine_stacks: stacking ({how})")
+                result = self._siril(work, [stack], ctx)
                 if result.returncode == 0 and out_image.exists():
                     done = True
                     break
                 errors.append(
-                    f"{name}, {blend}: siril exited {result.returncode}\n{result.stdout[-2000:]}"
+                    f"{name}, {how}: siril exited {result.returncode}\n{result.stdout[-2000:]}"
                 )
-                for f in work.iterdir():
-                    if f.name.startswith("in") and f.is_symlink():
-                        continue
-                    if f.is_dir() and not f.is_symlink():
-                        shutil.rmtree(f, ignore_errors=True)
-                    else:
-                        f.unlink(missing_ok=True)
+                out_image.unlink(missing_ok=True)
             if done:
                 break
+            _clear(work)
         if not done:
             raise RuntimeError("combine_stacks: could not align the stacks\n" + "\n".join(errors))
 
@@ -204,6 +234,22 @@ class CombineStacksNode(Node[CombineStacksParams]):
         shutil.rmtree(work, ignore_errors=True)
         ctx.progress(1.0, f"combine_stacks: combined {len(images)} stacks")
         return {"image": image_ref(out_image)}
+
+
+MOSAIC_SHARE = 0.85
+"""Nights form a mosaic when one of them covers less than this share of the
+combined frame. Dithering and a night's small framing drift stay above it."""
+
+
+def _clear(work: Path) -> None:
+    """Empty the work folder except the input links, for another attempt."""
+    for f in work.iterdir():
+        if f.name.startswith("in") and f.is_symlink():
+            continue
+        if f.is_dir() and not f.is_symlink():
+            shutil.rmtree(f, ignore_errors=True)
+        else:
+            f.unlink(missing_ok=True)
 
 
 def drop_soft_nights(images: list[Ref], ratio: float, ctx: RunContext) -> list[Ref]:
