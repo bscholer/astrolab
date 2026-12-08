@@ -15,10 +15,13 @@
   - drag the box: move it; drag a handle: resize from the opposite side
   - drag the knob above the box: turn it, snapping to 45 degree steps and
     to north up / east / south / west within 3 degrees (hold Alt for free)
+  - pick an aspect ratio (or the canvas's own shape) to hold new boxes and
+    resizes to it; the flip button swaps landscape and portrait
   Each drag commits on release.
 -->
 <script lang="ts">
   import { api, type FramingBox, type FramingInfo } from '$lib/api';
+  import { PRESETS, detect, fitDrag, largest, ratioOf, reshape, type Orientation } from '$lib/cropRatio';
 
   interface Props {
     /** Preview of the image the crop node frames (stretched for display). */
@@ -42,6 +45,19 @@
   let mode = $state<'idle' | 'new' | 'move' | 'resize' | 'rotate'>('idle');
   let busy = $state(false);
 
+  // Aspect ratio: read off the stored box until the user picks one.
+  let ratioId = $state('free');
+  let orient = $state<Orientation>('landscape');
+  let ratioPicked = false;
+  /** Width over height the box is held to, or null for free. */
+  const ratio = $derived(info ? ratioOf(ratioId, orient, info.width, info.height) : null);
+  /** Which way the box (or, before one is drawn, the next box) lies. */
+  const shownOrient = $derived<Orientation>(
+    box && box.width > 0 && box.height > 0 && box.width !== box.height
+      ? box.width > box.height ? 'landscape' : 'portrait'
+      : orient
+  );
+
   const paramsKey = $derived(JSON.stringify(params));
   let fetchSeq = 0;
   $effect(() => {
@@ -59,6 +75,13 @@
         info = next;
         error = null;
         if (mode === 'idle') box = next.box ? { ...next.box } : null;
+        if (!ratioPicked) {
+          const d = next.box
+            ? detect(next.box.width, next.box.height, next.width, next.height)
+            : { id: 'free', orient: (next.width >= next.height ? 'landscape' : 'portrait') as Orientation };
+          ratioId = d.id;
+          orient = d.orient;
+        }
       })
       .catch((e) => {
         if (seq === fetchSeq) error = e instanceof Error ? e.message : String(e);
@@ -167,8 +190,9 @@
     const b0 = start.box;
     if (mode === 'new') {
       const d = toLocal({ x: p.x - start.p.x, y: p.y - start.p.y }, b0.angle);
-      const mid = toWorld({ x: d.x / 2, y: d.y / 2 }, b0.angle);
-      box = { cx: start.p.x + mid.x, cy: start.p.y + mid.y, width: Math.abs(d.x), height: Math.abs(d.y), angle: b0.angle };
+      const s = ratio ? fitDrag(d.x, d.y, ratio) : { width: Math.abs(d.x), height: Math.abs(d.y) };
+      const mid = toWorld({ x: (Math.sign(d.x) * s.width) / 2, y: (Math.sign(d.y) * s.height) / 2 }, b0.angle);
+      box = { cx: start.p.x + mid.x, cy: start.p.y + mid.y, ...s, angle: b0.angle };
     } else if (mode === 'move') {
       const cx = Math.min(Math.max(b0.cx + p.x - start.p.x, 0), info.width);
       const cy = Math.min(Math.max(b0.cy + p.y - start.p.y, 0), info.height);
@@ -178,14 +202,18 @@
       const anchor = toWorld({ x: (-handle.x * b0.width) / 2, y: (-handle.y * b0.height) / 2 }, b0.angle);
       const ax = b0.cx + anchor.x, ay = b0.cy + anchor.y;
       const d = toLocal({ x: p.x - ax, y: p.y - ay }, b0.angle);
-      const half = toWorld({ x: handle.x ? d.x / 2 : 0, y: handle.y ? d.y / 2 : 0 }, b0.angle);
-      box = {
-        cx: ax + half.x,
-        cy: ay + half.y,
-        width: handle.x ? Math.abs(d.x) : b0.width,
-        height: handle.y ? Math.abs(d.y) : b0.height,
-        angle: b0.angle
-      };
+      let width = handle.x ? Math.abs(d.x) : b0.width;
+      let height = handle.y ? Math.abs(d.y) : b0.height;
+      if (ratio) {
+        // A corner follows whichever side reaches further; an edge drives
+        // the other side, which grows evenly about the box's middle line.
+        if (handle.x && handle.y) ({ width, height } = fitDrag(d.x, d.y, ratio));
+        else if (handle.x) height = width / ratio;
+        else width = height * ratio;
+      }
+      const sx = Math.sign(d.x) || handle.x, sy = Math.sign(d.y) || handle.y;
+      const half = toWorld({ x: handle.x ? (sx * width) / 2 : 0, y: handle.y ? (sy * height) / 2 : 0 }, b0.angle);
+      box = { cx: ax + half.x, cy: ay + half.y, width, height, angle: b0.angle };
     } else if (mode === 'rotate') {
       const a = (Math.atan2(p.x - b0.cx, -(p.y - b0.cy)) * 180) / Math.PI;
       box = { ...b0, angle: snap(a, e.altKey) };
@@ -234,6 +262,28 @@
     const a = Number(v);
     if (!box || !Number.isFinite(a)) return;
     box = { ...box, angle: norm(a) };
+    commit(box);
+  }
+  /** Hold the box to a preset: reshape it around its middle (same area,
+   *  kept inside the canvas), or frame the whole canvas when there is none. */
+  function setRatio(id: string) {
+    ratioPicked = true;
+    ratioId = id;
+    if (!info) return;
+    orient = shownOrient;
+    const r = ratioOf(id, orient, info.width, info.height);
+    if (r == null) return;
+    if (box) box = { ...box, ...reshape(box, r, info.width, info.height) };
+    else box = { cx: info.width / 2, cy: info.height / 2, ...largest(r, info.width, info.height), angle: 0 };
+    commit(box);
+  }
+  /** Swap landscape and portrait (the box's sides) about its middle. */
+  function flip() {
+    if (!info) return;
+    ratioPicked = true;
+    orient = shownOrient === 'landscape' ? 'portrait' : 'landscape';
+    if (!box) return;
+    box = { ...box, ...reshape({ width: box.height, height: box.width }, box.height / box.width, info.width, info.height) };
     commit(box);
   }
   function reset() {
@@ -343,6 +393,24 @@
     </div>
 
     <div class="controls">
+      <label class="ratio small">
+        <span class="muted">Ratio</span>
+        <select
+          value={ratioId}
+          onchange={(e) => setRatio((e.currentTarget as HTMLSelectElement).value)}
+          aria-label="Aspect ratio"
+        >
+          {#each PRESETS as p (p.id)}<option value={p.id}>{p.label}</option>{/each}
+        </select>
+      </label>
+      <button
+        type="button"
+        class="hbtn"
+        onclick={flip}
+        disabled={ratioId === '1:1' || (ratioId === 'free' && !box)}
+        title="Swap landscape and portrait"
+        aria-label="Swap landscape and portrait"
+      >{shownOrient === 'landscape' ? '▭ Landscape' : '▯ Portrait'}</button>
       {#if box}
         <span class="legend small">
           {size}
@@ -460,6 +528,19 @@
   }
   .angle input {
     width: 4.2rem;
+    background: var(--bg-elev-2);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 0.1rem 0.3rem;
+    font: inherit;
+  }
+  .ratio {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+  .ratio select {
     background: var(--bg-elev-2);
     color: var(--fg);
     border: 1px solid var(--border);
