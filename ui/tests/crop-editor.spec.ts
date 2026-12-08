@@ -99,3 +99,48 @@ test('draw a box, turn it with snaps, store it on the sky', async ({ page }) => 
   await expect.poll(() => posted.length).toBe(5);
   expect(posted[4].angle).toBeCloseTo(47, 5);
 });
+
+test('aspect ratios: frame the canvas, flip, hold a drawn box, read it back', async ({ page }) => {
+  await page.goto('/');
+  const posted = await mock(page);
+  await page.goto('/playground/crop?hash=h1');
+  const svg = page.locator('svg[aria-label="Crop picker"]');
+  await expect(svg).toBeVisible();
+  const r = (await svg.boundingBox())!;
+  const at = (x: number, y: number) => ({ x: r.x + (x / W) * r.width, y: r.y + (y / H) * r.height });
+  const select = page.getByLabel('Aspect ratio');
+  await expect(select).toHaveValue('free');
+
+  // With no box, a ratio frames the biggest box of that shape: 900 x 600.
+  await select.selectOption('3:2');
+  await expect.poll(() => posted.length).toBe(1);
+  expect(posted[0]).toMatchObject({ cx: 600, cy: 300, width: 900, height: 600, angle: 0 });
+
+  // Flip to portrait: same area, shrunk to fit the canvas's height.
+  await page.getByRole('button', { name: 'Swap landscape and portrait' }).click();
+  await expect.poll(() => posted.length).toBe(2);
+  expect(posted[1].width / posted[1].height).toBeCloseTo(2 / 3, 3);
+  expect(posted[1].height).toBeCloseTo(600, 0);
+  await expect(page.getByRole('button', { name: 'Swap landscape and portrait' })).toHaveText(/Portrait/);
+
+  // A new box drawn under 2:3 takes its size from the side that reaches further.
+  let p = at(100, 100);
+  await page.mouse.move(p.x, p.y);
+  await page.mouse.down();
+  p = at(400, 150);
+  await page.mouse.move(p.x, p.y, { steps: 5 });
+  await page.mouse.up();
+  await expect.poll(() => posted.length).toBe(3);
+  expect(posted[2].width).toBeCloseTo(300, -1);
+  expect(posted[2].width / posted[2].height).toBeCloseTo(2 / 3, 3);
+
+  // Opening it again reads the ratio off the stored box.
+  await page.goto('/playground/crop?hash=h1');
+  await expect(page.getByLabel('Aspect ratio')).toHaveValue('3:2');
+  await expect(page.getByRole('button', { name: 'Swap landscape and portrait' })).toHaveText(/Portrait/);
+
+  // Original holds the canvas's own 2:1, turned to the box's portrait.
+  await page.getByLabel('Aspect ratio').selectOption('original');
+  await expect.poll(() => posted.length).toBe(4);
+  expect(posted[3].width / posted[3].height).toBeCloseTo(1 / 2, 3);
+});
