@@ -128,8 +128,12 @@ export function formatDuration(start: string | null, end: string | null): string
   const t1 = end ? new Date(end).getTime() : Date.now();
   const sec = (t1 - t0) / 1000;
   if (sec < 1) return '<1s';
-  if (sec < 60) return `${sec.toFixed(1)}s`;
-  return `${Math.floor(sec / 60)}m ${Math.floor(sec % 60)}s`;
+  if (sec < 59.95) return `${sec.toFixed(1)}s`;
+  const whole = Math.round(sec);
+  const h = Math.floor(whole / 3600);
+  const m = Math.floor((whole % 3600) / 60);
+  const s = whole % 60;
+  return h ? `${h}h ${m}m` : `${m}m ${s}s`;
 }
 
 export function formatExposure(j: Pick<JobSummary, 'capture'>): string {
@@ -150,10 +154,12 @@ export function formatExposure(j: Pick<JobSummary, 'capture'>): string {
 export function formatIntegrationTime(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return '—';
   if (seconds < 1) return '—';
-  if (seconds < 60) return `${Math.round(seconds)}s`;
-  if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
-  const h = Math.floor(seconds / 3600);
-  const m = Math.round((seconds % 3600) / 60);
+  if (seconds < 59.5) return `${Math.round(seconds)}s`;
+  // Round to whole minutes first, so 59m 50s reads "1h", never "60m" or "1h 60m".
+  const mins = Math.round(seconds / 60);
+  if (mins < 60) return `${mins}m`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
   return m === 0 ? `${h}h` : `${h}h ${m}m`;
 }
 
