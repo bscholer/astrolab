@@ -99,3 +99,47 @@ test('draw a box, turn it with snaps, store it on the sky', async ({ page }) => 
   await expect.poll(() => posted.length).toBe(5);
   expect(posted[4].angle).toBeCloseTo(47, 5);
 });
+
+test('a chosen shape holds while drawing and resizing', async ({ page }) => {
+  await page.goto('/');
+  const posted = await mock(page);
+  await page.goto('/playground/crop?hash=h1');
+  const svg = page.locator('svg[aria-label="Crop picker"]');
+  await expect(svg).toBeVisible();
+  const r = (await svg.boundingBox())!;
+  const at = (x: number, y: number) => ({ x: r.x + (x / W) * r.width, y: r.y + (y / H) * r.height });
+  const drag = async (a: { x: number; y: number }, b: { x: number; y: number }) => {
+    await page.mouse.move(a.x, a.y);
+    await page.mouse.down();
+    await page.mouse.move(b.x, b.y, { steps: 5 });
+    await page.mouse.up();
+  };
+
+  // 1:1: a 600 x 300 drag gives a 300 x 300 box from the start corner.
+  await page.getByLabel('Shape').selectOption('1:1');
+  await drag(at(300, 150), at(900, 450));
+  await expect.poll(() => posted.length).toBe(1);
+  expect(posted[0].width).toBeCloseTo(300, -1);
+  expect(posted[0].height).toBeCloseTo(300, -1);
+  expect(posted[0].cx).toBeCloseTo(450, -1);
+
+  // 16:9 fits inside the box there is, on its centre.
+  await page.getByLabel('Shape').selectOption('16:9');
+  await expect.poll(() => posted.length).toBe(2);
+  expect(posted[1].width / posted[1].height).toBeCloseTo(16 / 9, 2);
+  expect(posted[1].width).toBeCloseTo(300, -1);
+  expect(posted[1].cx).toBeCloseTo(450, -1);
+
+  // A side handle keeps the shape too.
+  const right = page.locator('rect[aria-label="Resize"]').nth(3);
+  const hb = (await right.boundingBox())!;
+  await drag({ x: hb.x + hb.width / 2, y: hb.y + hb.height / 2 }, at(900, 300));
+  await expect.poll(() => posted.length).toBe(3);
+  expect(posted[2].width / posted[2].height).toBeCloseTo(16 / 9, 2);
+  expect(posted[2].width).toBeGreaterThan(500);
+
+  // Swap makes it portrait.
+  await page.getByRole('button', { name: 'Swap portrait and landscape' }).click();
+  await expect.poll(() => posted.length).toBe(4);
+  expect(posted[3].height / posted[3].width).toBeCloseTo(16 / 9, 2);
+});

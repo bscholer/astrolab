@@ -13,6 +13,9 @@
 
   - drag on empty picture: a new box (at the current angle)
   - drag the box: move it; drag a handle: resize from the opposite side
+  - pick a shape (1:1, 3:2, 16:9, ...) to hold the box to it while drawing
+    and resizing; ⇄ swaps portrait and landscape. With Free, hold Shift to
+    keep the box's current shape.
   - drag the knob above the box: turn it, snapping to 45 degree steps and
     to north up / east / south / west within 3 degrees (hold Alt for free)
   Each drag commits on release.
@@ -123,6 +126,58 @@
     return '';
   });
 
+  // --- shape --------------------------------------------------------------
+  /** Width over height the box is held to, or null for free. */
+  let ratio = $state<number | null>(null);
+  let ratioKey = $state('free');
+  const RATIOS: { key: string; label: string; w: number; h: number }[] = [
+    { key: '1:1', label: '1:1', w: 1, h: 1 },
+    { key: '5:4', label: '5:4', w: 5, h: 4 },
+    { key: '4:3', label: '4:3', w: 4, h: 3 },
+    { key: '3:2', label: '3:2', w: 3, h: 2 },
+    { key: '16:9', label: '16:9', w: 16, h: 9 },
+    { key: '2:1', label: '2:1', w: 2, h: 1 }
+  ];
+  /** The ratio to hold during this drag: the chosen one, or the box's own with Shift. */
+  let held: number | null = null;
+
+  /** The largest box of ratio r inside w x h. */
+  function fit(w: number, h: number, r: number): { width: number; height: number } {
+    return w / h > r ? { width: h * r, height: h } : { width: w, height: w / r };
+  }
+  function pickRatio(key: string) {
+    ratioKey = key;
+    if (key === 'free') {
+      ratio = null;
+      return;
+    }
+    let r: number;
+    if (key === 'image' && info) r = info.width / info.height;
+    else {
+      const p = RATIOS.find((x) => x.key === key);
+      if (!p) return;
+      r = p.w / p.h;
+    }
+    // A preset keeps the orientation of the box there is (a tall box stays tall).
+    if (key !== 'image' && box && box.height > box.width && r > 1) r = 1 / r;
+    ratio = r;
+    if (box && box.width > 0 && box.height > 0) {
+      box = { ...box, ...fit(box.width, box.height, r) };
+      commit(box);
+    }
+  }
+  function swap() {
+    if (ratio) ratio = 1 / ratio;
+    if (!box || !info) return;
+    // Turn the shape on its centre, then shrink it to stay on the picture.
+    let width = box.height, height = box.width;
+    const s = Math.min(1, info.width / width, info.height / height);
+    width *= s;
+    height *= s;
+    box = { ...box, width, height };
+    commit(box);
+  }
+
   // --- dragging -----------------------------------------------------------
   let start: { p: P; box: FramingBox } | null = null;
   let handle: P = { x: 0, y: 0 };
@@ -138,6 +193,7 @@
     mode = 'new';
     const p = pointer(e);
     const angle = box?.angle ?? 0;
+    held = ratio ?? (e.shiftKey && box && box.height > 0 ? box.width / box.height : null);
     start = { p, box: { cx: p.x, cy: p.y, width: 0, height: 0, angle } };
     box = { ...start.box };
   }
@@ -151,6 +207,7 @@
     if (!box) return;
     capture(e);
     mode = 'resize';
+    held = ratio ?? (e.shiftKey && box.height > 0 ? box.width / box.height : null);
     handle = { x: sx, y: sy };
     start = { p: pointer(e), box: { ...box } };
   }
@@ -166,7 +223,8 @@
     const p = pointer(e);
     const b0 = start.box;
     if (mode === 'new') {
-      const d = toLocal({ x: p.x - start.p.x, y: p.y - start.p.y }, b0.angle);
+      let d = toLocal({ x: p.x - start.p.x, y: p.y - start.p.y }, b0.angle);
+      if (held) d = shaped(d, held);
       const mid = toWorld({ x: d.x / 2, y: d.y / 2 }, b0.angle);
       box = { cx: start.p.x + mid.x, cy: start.p.y + mid.y, width: Math.abs(d.x), height: Math.abs(d.y), angle: b0.angle };
     } else if (mode === 'move') {
@@ -177,7 +235,19 @@
       // The opposite side stays put; the pointer is the new edge or corner.
       const anchor = toWorld({ x: (-handle.x * b0.width) / 2, y: (-handle.y * b0.height) / 2 }, b0.angle);
       const ax = b0.cx + anchor.x, ay = b0.cy + anchor.y;
-      const d = toLocal({ x: p.x - ax, y: p.y - ay }, b0.angle);
+      let d = toLocal({ x: p.x - ax, y: p.y - ay }, b0.angle);
+      if (held && handle.x && handle.y) {
+        d = shaped(d, held);
+      } else if (held && handle.x) {
+        // A side handle drives one side; the other follows, centred.
+        const half = toWorld({ x: d.x / 2, y: 0 }, b0.angle);
+        box = { cx: ax + half.x, cy: ay + half.y, width: Math.abs(d.x), height: Math.abs(d.x) / held, angle: b0.angle };
+        return;
+      } else if (held && handle.y) {
+        const half = toWorld({ x: 0, y: d.y / 2 }, b0.angle);
+        box = { cx: ax + half.x, cy: ay + half.y, width: Math.abs(d.y) * held, height: Math.abs(d.y), angle: b0.angle };
+        return;
+      }
       const half = toWorld({ x: handle.x ? d.x / 2 : 0, y: handle.y ? d.y / 2 : 0 }, b0.angle);
       box = {
         cx: ax + half.x,
@@ -190,6 +260,12 @@
       const a = (Math.atan2(p.x - b0.cx, -(p.y - b0.cy)) * 180) / Math.PI;
       box = { ...b0, angle: snap(a, e.altKey) };
     }
+  }
+
+  /** A drag vector cut to ratio r (width / height), keeping its signs. */
+  function shaped(d: P, r: number): P {
+    const { width, height } = fit(Math.abs(d.x), Math.abs(d.y), r);
+    return { x: Math.sign(d.x || 1) * width, y: Math.sign(d.y || 1) * height };
   }
 
   function onUp() {
@@ -364,6 +440,23 @@
       {:else}
         <span class="muted small">Drag on the picture to frame it.</span>
       {/if}
+      <label class="shape small">
+        Shape
+        <select value={ratioKey} onchange={(e) => pickRatio((e.currentTarget as HTMLSelectElement).value)}>
+          <option value="free">Free</option>
+          <option value="image">Like the picture</option>
+          {#each RATIOS as r (r.key)}
+            <option value={r.key}>{r.label}</option>
+          {/each}
+        </select>
+      </label>
+      <button
+        type="button"
+        class="hbtn"
+        onclick={swap}
+        disabled={!box && !ratio}
+        title="Swap portrait and landscape"
+        aria-label="Swap portrait and landscape">⇄</button>
       <span class="spacer"></span>
       {#if busy}<span class="muted small">saving…</span>{/if}
       <button type="button" class="hbtn ghost" onclick={reset} disabled={!box && !info.box}>Reset</button>
@@ -460,6 +553,20 @@
   }
   .angle input {
     width: 4.2rem;
+    background: var(--bg-elev-2);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 0.1rem 0.3rem;
+    font: inherit;
+  }
+  .shape {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    color: var(--fg-mute);
+  }
+  .shape select {
     background: var(--bg-elev-2);
     color: var(--fg);
     border: 1px solid var(--border);
