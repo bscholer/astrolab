@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import math
 import re
-import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -273,15 +272,23 @@ def flatten(d: np.ndarray, lit: np.ndarray, degree: int) -> np.ndarray:
 
 
 QUANTILES = (50, 70, 80, 90, 95, 98, 99.5)
-MIN_STAR_BLOCKS = 8
-"""Fewer star blocks than this in the shared sky and the scale comes from
-matched quantiles instead."""
+MIN_STARS = 12
+"""Fewer stars than this in the shared sky and the scale comes from matched
+quantiles instead."""
+MAX_STARS = 400
+APERTURE = 6
+"""Star flux radius (px), with the sky from a ring 9 to 13 px out: wide
+enough for the DWARF's tele stars after registration (FWHM about 3 to 4 px),
+so a softer night still puts its whole star inside."""
+RING = (9, 13)
 
 
 def _quantile_match(ours: np.ndarray, theirs: np.ndarray) -> tuple[float, float]:
-    """Scale and offset taking `ours` onto `theirs` (one channel, n block
-    means over the same sky): a straight line through their matched
-    quantiles. Used when the shared sky holds too few stars to measure."""
+    """Scale and offset taking `ours` onto `theirs` (one channel, samples of
+    the same sky): a straight line through their matched quantiles. Only for
+    a shared sky with too few stars to measure: on IC 1805 these quantiles
+    spanned 10% above the sky and the slopes followed the background's shape
+    (two nights of one panel came out 1.3 to 1.5 apart)."""
     q_o = np.percentile(ours, QUANTILES)
     q_t = np.percentile(theirs, QUANTILES)
     slope, icept = np.polyfit(q_o, q_t, 1)
@@ -289,46 +296,79 @@ def _quantile_match(ours: np.ndarray, theirs: np.ndarray) -> tuple[float, float]
     return a, float(np.median(q_t - a * q_o)) if a != slope else float(icept)
 
 
-def _highpass(m: np.ndarray, mask: np.ndarray, k: int = 2) -> np.ndarray:
-    """Each block less the median of the (2k+1)^2 blocks round it (inside
-    `mask`): stars stay, the sky and anything smooth goes."""
-    x = np.pad(np.where(mask, m, np.nan), ((0, 0), (k, k), (k, k)), constant_values=np.nan)
-    win = sliding_window_view(x, (2 * k + 1, 2 * k + 1), axis=(1, 2))
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN windows
-        local = np.nanmedian(win.reshape(*win.shape[:3], -1), axis=3)
-    return m - local
+def _local_max(img: np.ndarray, k: int = 3) -> np.ndarray:
+    """Pixels that are the maximum of the (2k+1)^2 box round them."""
+    p = np.pad(img, k, constant_values=-np.inf)
+    rows = sliding_window_view(p, 2 * k + 1, axis=1).max(axis=2)
+    box = sliding_window_view(rows, 2 * k + 1, axis=0).max(axis=2)
+    return img >= box
+
+
+def _stars(lum: np.ndarray, ok: np.ndarray, top: float) -> tuple[np.ndarray, np.ndarray]:
+    """Up to MAX_STARS star centres in `lum` where `ok`, brightest first,
+    leaving out stars near `top` (saturated, their flux is clipped)."""
+    vals = lum[ok]
+    if vals.size < 100:
+        return np.array([], int), np.array([], int)
+    vals = vals[:: max(1, vals.size // 200_000)]
+    med = float(np.median(vals))
+    sig = 1.4826 * float(np.median(np.abs(vals - med))) or 1e-12
+    cand = ok & (lum > med + 10 * sig) & (lum < 0.7 * top) & _local_max(lum)
+    ys, xs = np.nonzero(cand)
+    order = np.argsort(lum[ys, xs])[::-1]
+    # Skip the very brightest few: bloated, and often close to saturation.
+    order = order[min(5, order.size // 10) :][:MAX_STARS]
+    return ys[order], xs[order]
+
+
+def _flux(img: np.ndarray, ys: np.ndarray, xs: np.ndarray) -> np.ndarray:
+    """Aperture flux less the ring's median sky, (c, n)."""
+    R = RING[1]
+    off = np.arange(-R, R + 1)
+    dy, dx = np.meshgrid(off, off, indexing="ij")
+    r = np.hypot(dy, dx)
+    cut = img[:, ys[:, None, None] + dy, xs[:, None, None] + dx]  # (c, n, k, k)
+    ring = cut[:, :, (r >= RING[0]) & (r <= RING[1])]
+    sky = np.median(ring, axis=2)
+    ap = r <= APERTURE
+    return cut[:, :, ap].sum(axis=2) - sky * ap.sum()
 
 
 def _match(
     ours: np.ndarray, theirs: np.ndarray, shared: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     """Per-channel scale and offset taking `ours` onto `theirs`, both (c, h, w)
-    block means on the same grid, compared where `shared` is set.
+    pixels of the same sky, compared where `shared` is set.
 
-    The scale comes from the stars both nights see: each block less its
-    neighbours' median, so sky glow, vignetting and nebula drop out, and the
-    median ratio over the brightest star blocks (picked on both nights at
-    once, so neither night's noise picks them). Matched quantiles of the
-    whole overlap, used before, read every difference in the two nights'
-    gradients as a difference in scale: on a four-panel test with vignetting
-    and a horizon glow they set star brightness up to 2.5x apart between
-    panels. The offset is then the median difference over the shared sky.
-    Each night's stack was scaled into [0, 1] by its own brightest pixel, so
-    scales can differ several times over."""
+    The scale is the median ratio of the two nights' fluxes for the same
+    stars, each star's flux measured in an aperture with its own sky ring
+    taken off. That leaves out sky glow, vignetting, nebula and star size
+    (a softer night spreads a star but keeps its flux). The offset is then
+    the median difference over the shared sky. Each night's stack was scaled
+    into [0, 1] by its own brightest pixel, so scales can differ several
+    times over."""
     c = ours.shape[0]
     a = np.empty(c)
     b = np.empty(c)
-    ho, ht = _highpass(ours, shared), _highpass(theirs, shared)
+    R = RING[1]
+    ok = shared.copy()
+    ok[:R] = ok[-R:] = False
+    ok[:, :R] = ok[:, -R:] = False
+    ok = _shrink(ok, 2)  # the ring stays inside the shared sky
+    lum_t = theirs.mean(axis=0)
+    ys, xs = _stars(lum_t, ok, float(theirs.max()))
+    if ys.size:
+        keep = ours.mean(axis=0)[ys, xs] < 0.7 * float(ours.max())
+        ys, xs = ys[keep], xs[keep]
+    f_o = _flux(ours, ys, xs) if ys.size else np.zeros((c, 0))
+    f_t = _flux(theirs, ys, xs) if ys.size else np.zeros((c, 0))
+    step = max(1, int(shared.sum()) // 500_000)
     for ch in range(c):
-        o, t = ho[ch][shared], ht[ch][shared]
-        o_all, t_all = ours[ch][shared], theirs[ch][shared]
-        so = 1.4826 * float(np.nanmedian(np.abs(o))) or 1e-12
-        st = 1.4826 * float(np.nanmedian(np.abs(t))) or 1e-12
-        z = np.nan_to_num(o / so + t / st, nan=-np.inf)
-        stars = (z >= np.percentile(z, 95)) & (o > 3 * so) & (t > 3 * st)
-        if stars.sum() >= MIN_STAR_BLOCKS:
-            a[ch] = float(np.clip(np.median(t[stars] / o[stars]), 0.05, 20.0))
+        o_all = ours[ch][shared][::step]
+        t_all = theirs[ch][shared][::step]
+        good = (f_o[ch] > 0) & (f_t[ch] > 0)
+        if good.sum() >= MIN_STARS:
+            a[ch] = float(np.clip(np.median(f_t[ch][good] / f_o[ch][good]), 0.05, 20.0))
             b[ch] = float(np.median(t_all - a[ch] * o_all))
         else:
             a[ch], b[ch] = _quantile_match(o_all, t_all)
@@ -364,13 +404,6 @@ def blend(
     S = np.zeros((c, lay.height, lay.width), np.float32)
     Wt = np.zeros((lay.height, lay.width), np.float32)
     Hb, Wb = lay.height // BLOCK, lay.width // BLOCK
-    # Block-level running mosaic, for matching the next nights: plain block
-    # means of each night, averaged with one weight per night, and only
-    # blocks a night covers entirely (a partly covered block averages in its
-    # no-data zeros; a weight that varies inside a block, as the feather ramp
-    # does, biases star blocks; both pulled the scale 6% low).
-    Sb = np.zeros((c, Hb, Wb), np.float64)
-    Wbk = np.zeros((Hb, Wb), np.float64)
 
     # Placement order: the night with the most data first, then always the
     # one sharing the most sky with what is placed.
@@ -408,10 +441,11 @@ def blend(
         d[:, ~lit] = 0
         return flatten(d, lit, flatten_degree), lit, sigma
 
-    # Pass 1, on 8x8 blocks: each night's scale and offset onto the mosaic
-    # so far, and its noise once scaled. The noise has to be measured in the
-    # mosaic's units: a night scaled up 3x to match is 3x as noisy, and
-    # weighting it by its own unscaled noise trusted it 9x too much.
+    # Pass 1: each night's scale and offset onto the mosaic so far (S / Wt,
+    # one weight per night, no feather), and its noise once scaled. The noise
+    # has to be measured in the mosaic's units: a night scaled up 3x to match
+    # is 3x as noisy, and weighting it by its own unscaled noise trusted it
+    # 9x too much (IC 1805: a night scaled 0.34 counted 8x too little).
     gains: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     noise: dict[int, float] = {}
     for k, i in enumerate(order):
@@ -419,27 +453,25 @@ def blend(
         progress(0.5 * k / len(order), f"matching night {k + 1} of {len(order)}")
         d, lit, sigma = prepared(n)
         a, b = np.ones(c), np.zeros(c)
-        # Block grid of this night on the canvas: shift so blocks align.
-        dy, dx = (-n.y0) % BLOCK, (-n.x0) % BLOCK
-        mine = _block_means(d[:, dy:, dx:])
-        full = _lit_blocks(lit[dy:, dx:])
-        by, bx = (n.y0 + dy) // BLOCK, (n.x0 + dx) // BLOCK
-        h, w = min(full.shape[0], Hb - by), min(full.shape[1], Wb - bx)
-        region = (slice(by, by + h), slice(bx, bx + w))
+        ys, xs = slice(n.y0, n.y0 + n.h), slice(n.x0, n.x0 + n.w)
         if k > 0:
-            have = Wbk[region] > 0
-            shared = full[:h, :w] & have
-            if shared.sum() >= MIN_SHARED_BLOCKS:
-                theirs = Sb[(slice(None), *region)] / np.where(have, Wbk[region], 1)
-                a, b = _match(mine[:, :h, :w], theirs, shared)
+            have = Wt[ys, xs] > 0
+            shared = lit & have
+            if shared.sum() >= MIN_SHARED_BLOCKS * BLOCK * BLOCK:
+                theirs = S[:, ys, xs] / np.where(have, Wt[ys, xs], 1)
+                a, b = _match(d, theirs, shared)
+                del theirs
             else:
                 notes.append(f"{n.path.name} shares too little sky with the others to match")
         gains[i] = (a, b)
         noise[i] = sigma * float(np.mean(a))
-        wb = np.where(full[:h, :w], 1.0 / noise[i] ** 2, 0.0)
-        Wbk[region] += wb
-        Sb[(slice(None), *region)] += (mine[:, :h, :w] * a[:, None, None] + b[:, None, None]) * wb
+        w = np.float32(1.0 / noise[i] ** 2)
+        S[:, ys, xs] += np.where(lit, d * a[:, None, None].astype(np.float32)
+                                 + b[:, None, None].astype(np.float32), 0) * w
+        Wt[ys, xs] += lit * w
         del d, lit
+    S[:] = 0
+    Wt[:] = 0
 
     # Pass 2, on pixels: the weighted mean. Each night's weight is its
     # inverse variance times a ramp from its border, and the ramp also fades
