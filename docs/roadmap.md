@@ -37,7 +37,8 @@ pipeline's shape front and centre, and the shape is the part that almost never c
 5. **Human-made pictures.** AI helps build and test astrolab (the scope MCP is great for
    that). The app itself doesn't edit the picture for me. Deterministic diagnostics
    ("the background is green", "stars are clipped") are fine; an "AI, fix it" button
-   is not, at least to start.
+   is not, at least to start. Over MCP an assistant can move the same sliders I can,
+   when I ask it to, and every save is a version I can go back from.
 6. **Data should tell capture what to do.** Processing knows when a target needs more
    time. That knowledge should flow back into what the scope shoots.
 

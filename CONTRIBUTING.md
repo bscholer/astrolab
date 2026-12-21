@@ -300,6 +300,6 @@ are MIT-licensed.
 
 ## Adding an API endpoint or MCP tool
 
-Declare routes with `@http_endpoint` and tools with `@mcp_tool` from `server/endpoints.py`. Both take pydantic models and a per-exception `error_map`. Stack them to publish one function both ways (see `trigger_scan` in `server/api.py`).
+Declare routes with `@http_endpoint` and tools with `@mcp_tool` from `server/endpoints.py`. Both take pydantic models and a per-exception `error_map`. Stack them to publish one function both ways (see `scan_status` in `server/api.py`). Tools that need a smaller answer than the route gives, or a picture, live in `server/mcp_tools.py`. A tool that changes something needs `authentication=AuthMode.TOKEN`.
 
 After any change, run `python -m scripts.export_spec` and commit `docs/openapi.json` and `docs/mcp-tools.json`. A test fails when they are stale. Live copies are at `/openapi.json` and `POST /mcp` (`tools/list`). Endpoints with `authentication=AuthMode.TOKEN` need `ASTROLAB_API_TOKEN` and a bearer header.

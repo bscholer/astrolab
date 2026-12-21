@@ -45,7 +45,7 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -70,6 +70,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 import nodes.basic  # noqa: F401  registers nodes for job execution
 import server.catalog.adapters  # noqa: F401  registers ingest adapters
+import server.mcp_tools  # noqa: F401  registers MCP tools
 import server.scan_state as scan_state
 import server.sky as sky
 from server import (
@@ -1304,19 +1305,6 @@ def _remember_scan() -> None:
         log.warning("could not store the last scan", exc_info=True)
 
 
-@mcp_tool(
-    name="trigger_scan",
-    title="Scan the capture folder for new frames",
-    description=(
-        "Start a background scan of a capture folder so new frames appear in the library. "
-        "Returns at once; poll scan_status for progress. Fails if a scan is already running."
-    ),
-    annotations=ToolAnnotations(read_only_hint=False, idempotent_hint=True, open_world_hint=False),
-    error_map={
-        RootNotFoundError: "The capture folder does not exist.",
-        ScanAlreadyRunningError: "A scan is already running. Check scan_status.",
-    },
-)
 @http_endpoint(
     path="/api/scan",
     operation_id="triggerScan",
@@ -3731,14 +3719,15 @@ def queue_more_data(project_id: str, req: MoreDataRequest, conn: DBDep) -> dict:
         " GROUP BY exptime ORDER BY n DESC",
         ids,
     ).fetchall()
-    targets = get_setting(SETTING_SCOPE_TARGETS, [], db_path=job_manager.db_path) or []
     # Goals count the time the plan shows (shot under the name, plus same-filter
     # sessions over it), so the new goal starts from that. A mosaic's panels
     # each get the hours.
     snap = scope_scheduler.snapshot()
     time_on = snap.get("time_on_s") or snap.get("integrated_s", {})
     target = None
-    try:
+
+    def raise_goals(targets: list[dict]) -> list[dict]:
+        nonlocal target
         for name in names:
             targets, queued = queue_more(
                 targets,
@@ -3753,9 +3742,12 @@ def queue_more_data(project_id: str, req: MoreDataRequest, conn: DBDep) -> dict:
                 common_name=entry.common_name if entry else None,
             )
             target = target or queued
+        return targets
+
+    try:
+        _edit_plan(raise_goals)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    set_setting(SETTING_SCOPE_TARGETS, targets, db_path=job_manager.db_path)
     return {"target": target, "advice": _master_advice(conn, project)}
 
 
@@ -3984,6 +3976,69 @@ class ScopeTarget(BaseModel):
     """Name of the mosaic this target is a panel of."""
 
 
+_plan_lock = threading.RLock()
+"""Held while the plan (SETTING_SCOPE_TARGETS) is read, changed and written back."""
+
+
+def _edit_plan(change: Callable[[list[dict]], list[dict]]) -> list[dict]:
+    """Change the stored plan in one step, so two edits at once both count."""
+    with _plan_lock:
+        rows = get_setting(SETTING_SCOPE_TARGETS, [], db_path=job_manager.db_path) or []
+        rows = change(rows)
+        set_setting(SETTING_SCOPE_TARGETS, rows, db_path=job_manager.db_path)
+        return rows
+
+
+class PlanChanges(BaseModel):
+    """Settings of a plan target. A field left out stays; null goes back to automatic."""
+
+    model_config = ConfigDict(extra="forbid")
+    filter: Literal["vis", "astro", "duo"] | None = None
+    exposure_s: int | None = Field(None, ge=1, le=600)
+    gain: int | None = Field(None, ge=0)
+    goal_hours: float | None = Field(None, gt=0)
+
+
+class PlanPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    names: list[str] = Field(min_length=1)
+    changes: PlanChanges
+
+
+@app.post("/api/scope/plan")
+def add_plan_target(req: ScopeTarget) -> dict:
+    """Put one target at the end of the plan. One that is already there stays as it is."""
+
+    def add(rows: list[dict]) -> list[dict]:
+        if any(r["name"] == req.name for r in rows):
+            return rows
+        return [*rows, req.model_dump()]
+
+    return {"targets": _edit_plan(add)}
+
+
+@app.patch("/api/scope/plan", responses={404: {"description": "a name is not in the plan"}})
+def patch_plan_targets(req: PlanPatchRequest) -> dict:
+    """Change settings of the named plan targets (every panel, for a mosaic)."""
+    changes = req.changes.model_dump(exclude_unset=True)
+
+    def patch(rows: list[dict]) -> list[dict]:
+        missing = set(req.names) - {r["name"] for r in rows}
+        if missing:
+            raise HTTPException(
+                status_code=404, detail=f"not in the plan: {', '.join(sorted(missing))}"
+            )
+        return [{**r, **changes} if r["name"] in req.names else r for r in rows]
+
+    return {"targets": _edit_plan(patch)}
+
+
+@app.delete("/api/scope/plan")
+def delete_plan_targets(name: Annotated[list[str], Query(min_length=1)]) -> dict:
+    """Take the named targets off the plan. Frames already shot stay."""
+    return {"targets": _edit_plan(lambda rows: [r for r in rows if r["name"] not in name])}
+
+
 class ScopeAutoRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool
@@ -3996,7 +4051,7 @@ def put_scope_auto(req: ScopeAutoRequest) -> dict:
     """Turn the all-night scheduler on or off. Optionally replace the target list."""
     if req.targets is not None:
         rows = [t.model_dump() for t in req.targets]
-        set_setting(SETTING_SCOPE_TARGETS, rows, db_path=job_manager.db_path)
+        _edit_plan(lambda _: rows)
     set_setting(SETTING_SCOPE_AUTO, req.enabled, db_path=job_manager.db_path)
     if req.auto_stack is not None:
         set_setting(SETTING_SCOPE_AUTO_STACK, req.auto_stack, db_path=job_manager.db_path)
@@ -4089,19 +4144,22 @@ def put_scope_mosaic(req: MosaicRequest) -> dict:
         ).model_dump()
         for p in plan.panels
     ]
-    rows = get_setting(SETTING_SCOPE_TARGETS, [], db_path=job_manager.db_path) or []
-    rows = _without_mosaic(rows, name) + panels
-    set_setting(SETTING_SCOPE_TARGETS, rows, db_path=job_manager.db_path)
+    rows = _edit_plan(lambda rows: _without_mosaic(rows, name) + panels)
     return {"targets": rows, "plan": plan.model_dump()}
 
 
 @app.delete("/api/scope/mosaic")
 def delete_scope_mosaic(name: str) -> dict:
     """Take a mosaic's panels off the auto list. Frames already shot stay."""
-    rows = get_setting(SETTING_SCOPE_TARGETS, [], db_path=job_manager.db_path) or []
-    kept = _without_mosaic(rows, name)
-    set_setting(SETTING_SCOPE_TARGETS, kept, db_path=job_manager.db_path)
-    return {"targets": kept, "removed": len(rows) - len(kept)}
+    removed = 0
+
+    def drop(rows: list[dict]) -> list[dict]:
+        nonlocal removed
+        kept = _without_mosaic(rows, name)
+        removed = len(rows) - len(kept)
+        return kept
+
+    return {"targets": _edit_plan(drop), "removed": removed}
 
 
 class CoverageEntry(BaseModel):

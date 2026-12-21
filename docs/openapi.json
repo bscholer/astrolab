@@ -1168,6 +1168,89 @@
         "title": "PatchSettingsRequest",
         "type": "object"
       },
+      "PlanChanges": {
+        "additionalProperties": false,
+        "description": "Settings of a plan target. A field left out stays; null goes back to automatic.",
+        "properties": {
+          "exposure_s": {
+            "anyOf": [
+              {
+                "maximum": 600.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exposure S"
+          },
+          "filter": {
+            "anyOf": [
+              {
+                "enum": [
+                  "vis",
+                  "astro",
+                  "duo"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filter"
+          },
+          "gain": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gain"
+          },
+          "goal_hours": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Goal Hours"
+          }
+        },
+        "title": "PlanChanges",
+        "type": "object"
+      },
+      "PlanPatchRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "changes": {
+            "$ref": "#/components/schemas/PlanChanges"
+          },
+          "names": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Names",
+            "type": "array"
+          }
+        },
+        "required": [
+          "names",
+          "changes"
+        ],
+        "title": "PlanPatchRequest",
+        "type": "object"
+      },
       "PortType": {
         "enum": [
           "image/png",
@@ -5129,6 +5212,133 @@
           }
         },
         "summary": "Stop Scope Trace"
+      }
+    },
+    "/api/scope/plan": {
+      "delete": {
+        "description": "Take the named targets off the plan. Frames already shot stay.",
+        "operationId": "delete_plan_targets_api_scope_plan_delete",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "title": "Name",
+              "type": "array"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Delete Plan Targets Api Scope Plan Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Plan Targets"
+      },
+      "patch": {
+        "description": "Change settings of the named plan targets (every panel, for a mosaic).",
+        "operationId": "patch_plan_targets_api_scope_plan_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlanPatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Patch Plan Targets Api Scope Plan Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "a name is not in the plan"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Plan Targets"
+      },
+      "post": {
+        "description": "Put one target at the end of the plan. One that is already there stays as it is.",
+        "operationId": "add_plan_target_api_scope_plan_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScopeTarget"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Add Plan Target Api Scope Plan Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Add Plan Target"
       }
     },
     "/api/scope/pointing": {

@@ -13,6 +13,7 @@ from server.endpoints import (
     AuthMode,
     StatusHint,
     ToolAnnotations,
+    ToolImage,
     http_endpoint,
     mcp_tool,
     mount_endpoints,
@@ -75,8 +76,13 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     def secret(p: EchoIn) -> EchoOut:
         return EchoOut(text="ok")
 
+    @mcp_tool(name="picture", title="Picture", description="A picture.")
+    def picture() -> ToolImage:
+        return ToolImage(b"jpeg", {"what": "test"})
+
     app = FastAPI()
     mount_endpoints(app)
+    app.add_api_route("/{path:path}", lambda path: "the web UI", methods=["GET"])
     return TestClient(app)
 
 
@@ -152,6 +158,64 @@ def test_mcp_token_tool_requires_bearer(
     args = {"name": "secret", "arguments": {"name": "x"}}
     assert _rpc(client, "tools/call", args)["isError"] is True
     assert _rpc(client, "tools/call", args, {"Authorization": "Bearer s3cret"})["isError"] is False
+
+
+def test_mcp_image_result(client: TestClient) -> None:
+    text, image = _rpc(client, "tools/call", {"name": "picture"})["content"]
+    assert text == {"type": "text", "text": '{"what": "test"}'}
+    assert image == {"type": "image", "data": "anBlZw==", "mimeType": "image/jpeg"}
+
+
+def test_mcp_handshake_keeps_a_known_version_and_offers_the_newest_otherwise(
+    client: TestClient,
+) -> None:
+    for asked, got in (("2025-06-18", "2025-06-18"), ("2020-01-01", "2025-11-25")):
+        assert _rpc(client, "initialize", {"protocolVersion": asked})["protocolVersion"] == got
+
+
+def _modern(
+    client: TestClient, method: str, version: str = "2026-07-28", drop: str = "", **params
+):
+    headers = {"MCP-Protocol-Version": version, "Mcp-Method": method}
+    if "name" in params:
+        headers["Mcp-Name"] = params["name"]
+    headers.pop(drop, None)
+    params["_meta"] = {"io.modelcontextprotocol/protocolVersion": version}
+    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    return client.post("/mcp", json=body, headers=headers)
+
+
+def test_mcp_stateless_requests(client: TestClient) -> None:
+    found = _modern(client, "server/discover").json()["result"]
+    assert found["supportedVersions"] == ["2026-07-28"] and found["resultType"] == "complete"
+    assert found["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "astrolab"
+    listed = _modern(client, "tools/list").json()["result"]
+    assert listed["ttlMs"] > 0 and listed["cacheScope"] == "private"
+    done = _modern(client, "tools/call", name="echo", arguments={"name": "a"}).json()["result"]
+    assert done["structuredContent"] == {"text": "a"} and done["resultType"] == "complete"
+
+
+def test_mcp_stateless_requests_that_are_refused(client: TestClient) -> None:
+    def refused(r) -> tuple[int, int]:
+        return r.status_code, r.json()["error"]["code"]
+
+    old = _modern(client, "tools/list", version="2099-01-01")
+    assert refused(old) == (400, -32022)
+    assert old.json()["error"]["data"]["supported"] == ["2026-07-28"]
+    for header in ("MCP-Protocol-Version", "Mcp-Method", "Mcp-Name"):
+        r = _modern(client, "tools/call", drop=header, name="echo", arguments={"name": "a"})
+        assert refused(r) == (400, -32020), header
+    assert refused(_modern(client, "initialize")) == (404, -32601)
+
+
+def test_mcp_is_post_only_and_refuses_other_sites(client: TestClient) -> None:
+    assert client.get("/mcp").status_code == 405
+    assert client.delete("/mcp").status_code == 405
+    body = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    evil = client.post("/mcp", json=body, headers={"Origin": "https://evil.example"})
+    assert evil.status_code == 403
+    own = client.post("/mcp", json=body, headers={"Origin": "http://testserver"})
+    assert own.status_code == 200
 
 
 def test_duplicate_operation_id_is_rejected(client: TestClient) -> None:

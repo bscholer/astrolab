@@ -1,6 +1,626 @@
 [
   {
     "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Add a catalog object to the plan the all-night scheduler works through. If Run all night is on, the scope may shoot it tonight.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "filter": {
+          "anyOf": [
+            {
+              "enum": [
+                "vis",
+                "astro",
+                "duo"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Leave out to pick by object type (duo-band for emission nebulae).",
+          "title": "Filter"
+        },
+        "goal_hours": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "maximum": 200,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Stop at this many hours in total, counting what is already shot. Leave out for no limit.",
+          "title": "Goal Hours"
+        },
+        "name": {
+          "description": "A catalog id or common name: 'NGC 7000', 'M 31', 'Heart Nebula'.",
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "AddTargetIn",
+      "type": "object"
+    },
+    "name": "add_plan_target",
+    "title": "Add a target to the plan"
+  },
+  {
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "The editor's sliders and switches for a project, with their current values, ranges and defaults, and the project's latest versions.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "project_id": {
+          "description": "The id from list_projects.",
+          "title": "Project Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "title": "ProjectIn",
+      "type": "object"
+    },
+    "name": "edit_controls",
+    "title": "A picture's sliders"
+  },
+  {
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "A target's sessions, newest first, with filter, exposure and failed frames.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": 30,
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "target_id": {
+          "description": "The id from list_targets.",
+          "title": "Target Id",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "target_id"
+      ],
+      "title": "GetTargetIn",
+      "type": "object"
+    },
+    "name": "get_target",
+    "title": "One target's sessions"
+  },
+  {
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "For the latest night with captures (or a given one): the targets shot, how much was kept or thrown out, and what each target's master stack gained.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "night": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "YYYY-MM-DD. Leave out for the latest night.",
+          "title": "Night"
+        }
+      },
+      "title": "LastNightIn",
+      "type": "object"
+    },
+    "name": "last_night",
+    "title": "What last night brought"
+  },
+  {
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Pipeline jobs, newest first, with the error of any that failed.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "job_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "One job in detail, with its quality numbers and last events.",
+          "title": "Job Id"
+        },
+        "limit": {
+          "default": 15,
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "enum": [
+                "queued",
+                "running",
+                "completed",
+                "failed",
+                "interrupted"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Status"
+        }
+      },
+      "title": "ListJobsIn",
+      "type": "object"
+    },
+    "name": "list_jobs",
+    "title": "Processing jobs"
+  },
+  {
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Processing projects, last changed first. A master is a project astrolab keeps up to date with every kept night of a target.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": 20,
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "search": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Part of a project or target name.",
+          "title": "Search"
+        }
+      },
+      "title": "ListProjectsIn",
+      "type": "object"
+    },
+    "name": "list_projects",
+    "title": "Projects and masters"
+  },
+  {
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Everything captured so far: sessions, frames, failed frames and usable hours.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": 30,
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "search": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Part of a name, common name or catalog id.",
+          "title": "Search"
+        },
+        "sort": {
+          "default": "recent",
+          "enum": [
+            "recent",
+            "hours",
+            "name"
+          ],
+          "title": "Sort",
+          "type": "string"
+        }
+      },
+      "title": "ListTargetsIn",
+      "type": "object"
+    },
+    "name": "list_targets",
+    "title": "Targets in the library"
+  },
+  {
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "For each master stack: its hours, and how much noise more hours would remove, biggest gain first.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": 15,
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "only_needing_time": {
+          "default": true,
+          "description": "Leave out masters that gain little or already have time planned.",
+          "title": "Only Needing Time",
+          "type": "boolean"
+        }
+      },
+      "title": "AdviceIn",
+      "type": "object"
+    },
+    "name": "more_time_advice",
+    "title": "Which masters need more time"
+  },
+  {
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Show the picture with these slider settings on top of the saved ones, in a second or two. Saves nothing. Star size is approximate, and controls marked needs_full_render do not show here.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "max_edge": {
+          "default": 1280,
+          "description": "Longest side in pixels.",
+          "maximum": 2048,
+          "minimum": 256,
+          "title": "Max Edge",
+          "type": "integer"
+        },
+        "project_id": {
+          "description": "The id from list_projects.",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "maxItems": 4,
+              "minItems": 4,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Zoom in: the part to show as [x0, y0, x1, y1], fractions of the width and height from the top left. Leave out for the whole picture.",
+          "title": "Region"
+        },
+        "settings": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "description": "Control id to value, only the ones to change, such as {'contrast': 25, 'green': true}. null puts a control back to the recipe's value.",
+          "title": "Settings",
+          "type": "object"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "title": "PreviewEditIn",
+      "type": "object"
+    },
+    "name": "preview_edit",
+    "title": "Try slider settings"
+  },
+  {
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "The finished picture of a project, from the full-size render. Use region to look at detail such as stars or noise.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "max_edge": {
+          "default": 1280,
+          "description": "Longest side in pixels.",
+          "maximum": 2048,
+          "minimum": 256,
+          "title": "Max Edge",
+          "type": "integer"
+        },
+        "project_id": {
+          "title": "Project Id",
+          "type": "string"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "maxItems": 4,
+              "minItems": 4,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Zoom in: the part to show as [x0, y0, x1, y1], fractions of the width and height from the top left. Leave out for the whole picture.",
+          "title": "Region"
+        },
+        "version": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A version number from edit_controls. Leave out for the current one.",
+          "title": "Version"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "title": "ProjectImageIn",
+      "type": "object"
+    },
+    "name": "project_image",
+    "title": "See a project's picture"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Raise the scheduler's goal for a master's target by some hours, adding the target to the plan if needed. A mosaic gets the hours on every panel.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "hours": {
+          "description": "Hours to add on top of what is shot so far.",
+          "exclusiveMinimum": 0,
+          "maximum": 50,
+          "title": "Hours",
+          "type": "number"
+        },
+        "project_id": {
+          "description": "A master's id, from more_time_advice or list_projects.",
+          "title": "Project Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "hours"
+      ],
+      "title": "QueueMoreIn",
+      "type": "object"
+    },
+    "name": "queue_more_time",
+    "title": "Plan more time on a master"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Take a target, or every panel of a mosaic, off the scheduler's plan. Frames already shot stay in the library.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "A name from the plan in scope_status, or a mosaic's name.",
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "RemoveTargetIn",
+      "type": "object"
+    },
+    "name": "remove_plan_target",
+    "title": "Take a target off the plan"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Make an earlier or later version of a project the current one. Deletes nothing.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "project_id": {
+          "description": "The id from list_projects.",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "version": {
+          "description": "A version number from edit_controls.",
+          "title": "Version",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "project_id",
+        "version"
+      ],
+      "title": "RestoreIn",
+      "type": "object"
+    },
+    "name": "restore_version",
+    "title": "Go back to a version"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Save slider settings as a new version of the project and start its full-size render. Earlier versions stay, and restore_version goes back to one.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "anyOf": [
+            {
+              "maxLength": 120,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A short name for the version.",
+          "title": "Label"
+        },
+        "project_id": {
+          "description": "The id from list_projects.",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "settings": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "description": "Control id to value, only the ones to change, such as {'contrast': 25, 'green': true}. null puts a control back to the recipe's value.",
+          "minProperties": 1,
+          "title": "Settings",
+          "type": "object"
+        }
+      },
+      "required": [
+        "project_id",
+        "settings"
+      ],
+      "title": "SaveEditIn",
+      "type": "object"
+    },
+    "name": "save_edit",
+    "title": "Save slider settings"
+  },
+  {
+    "annotations": {
       "idempotentHint": true,
       "openWorldHint": false,
       "readOnlyHint": true
@@ -121,39 +741,134 @@
     "annotations": {
       "idempotentHint": true,
       "openWorldHint": false,
-      "readOnlyHint": false
+      "readOnlyHint": true
     },
-    "description": "Start a background scan of a capture folder so new frames appear in the library. Returns at once; poll scan_status for progress. Fails if a scan is already running.",
+    "description": "A picture from the scope right now. Does not move it.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
-        "root": {
-          "title": "Root",
+        "source": {
+          "default": "wide",
+          "description": "wide or tele: a live frame from that camera; tele can take over a minute. stack: the scope's own live stack of what it is shooting.",
+          "enum": [
+            "wide",
+            "tele",
+            "stack"
+          ],
+          "title": "Source",
           "type": "string"
         }
       },
-      "required": [
-        "root"
-      ],
-      "title": "ScanRequest",
+      "title": "ScopeImageIn",
+      "type": "object"
+    },
+    "name": "scope_image",
+    "title": "See through the scope"
+  },
+  {
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Whether the scope is reachable, its battery, storage and temperatures, what the all-night scheduler is doing and why, and the plan it works through.",
+    "inputSchema": {
+      "properties": {},
+      "type": "object"
+    },
+    "name": "scope_status",
+    "title": "Scope, scheduler and plan"
+  },
+  {
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "description": "Cloud, rain and snow at the user's site over the next 12 hours.",
+    "inputSchema": {
+      "properties": {},
+      "type": "object"
+    },
+    "name": "scope_weather",
+    "title": "Weather for the next 12 hours"
+  },
+  {
+    "annotations": {
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Deep-sky targets up tonight from the user's site, best first, with the hours each is above the horizon and any houses and trees, and the time already shot on it.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": 15,
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "max_hours_shot": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only targets with at most this much time already on them.",
+          "title": "Max Hours Shot"
+        },
+        "max_magnitude": {
+          "default": 12.0,
+          "title": "Max Magnitude",
+          "type": "number"
+        },
+        "min_hours_up": {
+          "default": 1.0,
+          "description": "Hours it must be up tonight.",
+          "minimum": 0,
+          "title": "Min Hours Up",
+          "type": "number"
+        },
+        "object_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only types containing this, such as 'nebula' or 'galaxy'.",
+          "title": "Object Type"
+        }
+      },
+      "title": "TonightIn",
+      "type": "object"
+    },
+    "name": "tonight",
+    "title": "What is worth shooting tonight"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Start a background scan of the capture folder so new frames appear in the library. Returns at once; scan_status has the progress.",
+    "inputSchema": {
+      "properties": {},
       "type": "object"
     },
     "name": "trigger_scan",
-    "outputSchema": {
-      "additionalProperties": false,
-      "properties": {
-        "status": {
-          "const": "started",
-          "title": "Status",
-          "type": "string"
-        }
-      },
-      "required": [
-        "status"
-      ],
-      "title": "ScanStarted",
-      "type": "object"
-    },
     "title": "Scan the capture folder for new frames"
   }
 ]

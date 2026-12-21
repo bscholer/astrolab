@@ -143,7 +143,7 @@ astrolab works out where files came from by reading their FITS headers, so folde
 
 ## API
 
-Every endpoint is in the OpenAPI spec ([docs/openapi.json](docs/openapi.json)). astrolab serves an MCP endpoint at `/mcp` with a few tools so far ([docs/mcp-tools.json](docs/mcp-tools.json)). The relay has its own MCP server for driving the scope directly. Prometheus metrics are at `/metrics`, and OpenTelemetry traces are sent when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+Every endpoint is in the OpenAPI spec ([docs/openapi.json](docs/openapi.json)). astrolab serves MCP at `/mcp` ([docs/mcp-tools.json](docs/mcp-tools.json)): ask what is up tonight or what last night brought, look at pictures, try the editor's sliders, and change the plan. Tools that change something need `ASTROLAB_API_TOKEN` set on the server and sent as a bearer token: `claude mcp add --transport http astrolab http://<host>:8000/mcp --header "Authorization: Bearer <token>"`. The relay has its own MCP server for driving the scope directly. Prometheus metrics are at `/metrics`, and OpenTelemetry traces are sent when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 
 ## Hardware and OS
 
