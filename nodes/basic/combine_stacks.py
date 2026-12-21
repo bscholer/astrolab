@@ -99,6 +99,18 @@ class CombineStacksParams(BaseModel):
         "through Siril's stack instead. 0 always uses Siril's stack.",
         json_schema_extra={"ui_section": "advanced"},
     )
+    flatten_degree: int = Field(
+        default=3,
+        ge=0,
+        le=4,
+        description="For a mosaic, take each night's smooth background out before "
+        "blending: a polynomial of this degree through its sky (nebula and star "
+        "clusters left out of the fit). Removes the vignetting and sky glow that "
+        "show as dark bands along overlaps and a step at every panel edge. "
+        "Lower it if a nebula that fills a whole panel loses its faint outskirts; "
+        "0 turns it off.",
+        json_schema_extra={"ui_section": "advanced"},
+    )
     framing: Literal["max", "min", "first"] = Field(
         default="max",
         description="Output frame: 'max' keeps the union of all nights, 'min' only the "
@@ -110,7 +122,7 @@ class CombineStacksParams(BaseModel):
 @register("combine_stacks")
 class CombineStacksNode(Node[CombineStacksParams]):
     id = "combine_stacks"
-    version = 10
+    version = 11
     tier = "keep"
     uses_siril = True
 
@@ -190,6 +202,7 @@ class CombineStacksNode(Node[CombineStacksParams]):
                     notes = mosaic.blend(
                         lay, out_image, params.feather,
                         lambda f, m: ctx.progress(0.6 + 0.3 * f, f"combine_stacks: {m}"),
+                        flatten_degree=params.flatten_degree,
                     )
                     for note in notes:
                         ctx.warn("partial", f"combine_stacks: {note}")
