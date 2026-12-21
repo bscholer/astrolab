@@ -200,20 +200,16 @@
     try {
       const current = (await api.getScope()).targets ?? [];
       const on = current.some((t) => t.name === e.name);
-      const targets = on
-        ? current.filter((t) => t.name !== e.name)
-        : [
-            ...current,
-            {
-              name: e.name,
-              ra_deg: e.ra_deg,
-              dec_deg: e.dec_deg,
-              object_type: e.object_type,
-              display_name: displayName(e),
-              common_name: e.common_name,
-            },
-          ];
-      await api.setScopeAuto({ enabled: !!scope?.scheduler?.enabled, targets });
+      if (on) await api.removePlanTargets([e.name]);
+      else
+        await api.addPlanTarget({
+          name: e.name,
+          ra_deg: e.ra_deg,
+          dec_deg: e.dec_deg,
+          object_type: e.object_type,
+          display_name: displayName(e),
+          common_name: e.common_name,
+        });
       toast.success(on ? `Took ${displayName(e)} out of the plan.` : `Added ${displayName(e)} to the plan.`);
       await refreshScope();
     } catch (err) {

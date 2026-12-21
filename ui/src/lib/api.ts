@@ -914,6 +914,11 @@ export interface ScopeAutoTarget {
   mosaic?: string | null;
 }
 
+/** The settings of a plan target that can change; null is automatic. */
+export type PlanChanges = Partial<
+  Pick<ScopeAutoTarget, 'filter' | 'exposure_s' | 'gain' | 'goal_hours'>
+>;
+
 export interface ScopeJob {
   id?: string;
   state: string;
@@ -1375,6 +1380,15 @@ export const api = {
     postJSON<{ target: string }>('/api/scope/observe', req),
   setScopeAuto: (req: { enabled: boolean; targets?: ScopeAutoTarget[]; auto_stack?: boolean }) =>
     putJSON<{ targets: ScopeAutoTarget[] }>('/api/scope/auto', req),
+  addPlanTarget: (target: ScopeAutoTarget) =>
+    postJSON<{ targets: ScopeAutoTarget[] }>('/api/scope/plan', target),
+  /** Change settings of the named targets only, so edits made elsewhere survive. */
+  patchPlanTargets: (names: string[], changes: PlanChanges) =>
+    patchJSON<{ targets: ScopeAutoTarget[] }>('/api/scope/plan', { names, changes }),
+  removePlanTargets: (names: string[]) =>
+    deleteJSON<{ targets: ScopeAutoTarget[] }>(
+      `/api/scope/plan?${new URLSearchParams(names.map((n) => ['name', n]))}`
+    ),
   setScopeAlerts: (url: string) => putJSON<{ alert_url_set: boolean }>('/api/scope/alerts', { url }),
   stopScope: () => postJSON<{ message: string }>('/api/scope/stop', {}),
   startScopePano: (teleCovered = false) =>

@@ -9,6 +9,8 @@ unchanged. ``mount_endpoints(app)`` installs everything on a FastAPI app.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hmac
 import inspect
 import json
@@ -18,6 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Any, get_type_hints
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -28,7 +31,18 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 log = logging.getLogger("astrolab.endpoints")
 
 TOKEN_ENV = "ASTROLAB_API_TOKEN"
-MCP_PROTOCOL_VERSION = "2025-06-18"
+MCP_MODERN_VERSION = "2026-07-28"
+"""Stateless MCP: no handshake, each request names its protocol version."""
+MCP_LEGACY_VERSIONS = ("2025-11-25", "2025-06-18")
+"""Versions that start with `initialize`, newest first."""
+MCP_INSTRUCTIONS = (
+    "astrolab runs a DWARF 3 smart telescope and processes its pictures. Times are UTC "
+    "unless a field says otherwise. Hours in the plan and goals count all time ever shot on "
+    "a target, not one night. To edit a picture, read edit_controls, try settings with "
+    "preview_edit (nothing is saved), and call save_edit once the person likes the result."
+)
+_META = "io.modelcontextprotocol/"
+_LIST_TTL_MS = 60_000
 
 HttpMethod = str
 
@@ -57,6 +71,15 @@ class ToolAnnotations(BaseModel):
     destructive_hint: bool | None = Field(None, serialization_alias="destructiveHint")
     idempotent_hint: bool | None = Field(None, serialization_alias="idempotentHint")
     open_world_hint: bool | None = Field(None, serialization_alias="openWorldHint")
+
+
+@dataclass(frozen=True)
+class ToolImage:
+    """A picture a tool returns, with what it shows as text next to it."""
+
+    data: bytes
+    caption: dict[str, Any]
+    mime_type: str = "image/jpeg"
 
 
 @dataclass(frozen=True)
@@ -292,8 +315,11 @@ def tool_manifest() -> list[dict[str, Any]]:
     return tools
 
 
-def _rpc_error(rpc_id: Any, code: int, message: str) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
+def _rpc_error(rpc_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
+    return {"jsonrpc": "2.0", "id": rpc_id, "error": error}
 
 
 def _tool_result(text: str, *, is_error: bool, structured: Any = None) -> dict[str, Any]:
@@ -325,13 +351,65 @@ async def _call_tool(
             log.exception("mcp tool %s failed", spec.name)
             return _tool_result("Internal error.", is_error=True)
         return _tool_result(message(exc) if callable(message) else message, is_error=True)
+    if isinstance(value, ToolImage):
+        result = _tool_result(json.dumps(value.caption), is_error=False)
+        result["content"].append(
+            {
+                "type": "image",
+                "data": base64.b64encode(value.data).decode(),
+                "mimeType": value.mime_type,
+            }
+        )
+        return result
     data = value.model_dump(mode="json") if isinstance(value, BaseModel) else value
-    return _tool_result(
-        json.dumps(data), is_error=False, structured=data if isinstance(data, dict) else None
-    )
+    # Structured content only where the tool declares an output schema: it repeats the
+    # text, and clients count both against their size limit.
+    structured = data if spec.response_model is not None else None
+    return _tool_result(json.dumps(data), is_error=False, structured=structured)
+
+
+def _origin_ok(request: Request) -> bool:
+    """Browsers send Origin. Only pages this server itself served may call the endpoint."""
+    origin = request.headers.get("origin")
+    return origin is None or urlsplit(origin).netloc == request.headers.get("host")
+
+
+def _header_value(raw: str | None) -> str | None:
+    """A mirrored header, decoded when the client had to send it as base64."""
+    if raw is None or not (raw.startswith("=?base64?") and raw.endswith("?=")):
+        return raw
+    try:
+        return base64.b64decode(raw[9:-2], validate=True).decode()
+    except (binascii.Error, UnicodeDecodeError):
+        return None
+
+
+def _modern_fault(request: Request, rpc_id: Any, method: Any, params: dict) -> JSONResponse | None:
+    """Why a request in the 2026-07-28 style is malformed, or None when it is fine."""
+    header = request.headers.get("mcp-protocol-version")
+    version = (params.get("_meta") or {}).get(f"{_META}protocolVersion")
+    if version is not None and version == header and version != MCP_MODERN_VERSION:
+        data = {"supported": [MCP_MODERN_VERSION], "requested": version}
+        error = _rpc_error(rpc_id, -32022, "unsupported protocol version", data)
+        return JSONResponse(error, status_code=400)
+    wrong = None
+    if version is None or header != version:
+        wrong = "MCP-Protocol-Version"
+    elif request.headers.get("mcp-method") != method:
+        wrong = "Mcp-Method"
+    elif method == "tools/call" and (
+        _header_value(request.headers.get("mcp-name")) != params.get("name")
+    ):
+        wrong = "Mcp-Name"
+    if wrong is None:
+        return None
+    message = f"Header mismatch: {wrong} is missing or differs from the request body"
+    return JSONResponse(_rpc_error(rpc_id, -32020, message), status_code=400)
 
 
 async def _mcp_endpoint(request: Request) -> Response:
+    if not _origin_ok(request):
+        return JSONResponse(_rpc_error(None, -32600, "origin not allowed"), status_code=403)
     try:
         msg = await request.json()
     except ValueError:
@@ -339,15 +417,35 @@ async def _mcp_endpoint(request: Request) -> Response:
     if not isinstance(msg, dict):
         return JSONResponse(_rpc_error(None, -32600, "batches are not supported"), status_code=400)
     rpc_id, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if not isinstance(params, dict):
+        return JSONResponse(_rpc_error(rpc_id, -32602, "params must be an object"), status_code=400)
     if rpc_id is None:
         return Response(status_code=202)
-    if method == "initialize":
-        result: dict[str, Any] = {
-            "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "astrolab", "version": request.app.version},
+    header = request.headers.get("mcp-protocol-version")
+    modern = (
+        method == "server/discover"
+        or f"{_META}protocolVersion" in (params.get("_meta") or {})
+        or header == MCP_MODERN_VERSION
+    )
+    if modern and (fault := _modern_fault(request, rpc_id, method, params)) is not None:
+        return fault
+    server_info = {"name": "astrolab", "version": request.app.version}
+    result: dict[str, Any]
+    if method == "server/discover":
+        result = {
+            "supportedVersions": [MCP_MODERN_VERSION],
+            "capabilities": {"tools": {}},
+            "instructions": MCP_INSTRUCTIONS,
         }
-    elif method == "ping":
+    elif method == "initialize" and not modern:
+        asked = params.get("protocolVersion")
+        result = {
+            "protocolVersion": asked if asked in MCP_LEGACY_VERSIONS else MCP_LEGACY_VERSIONS[0],
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": server_info,
+            "instructions": MCP_INSTRUCTIONS,
+        }
+    elif method == "ping" and not modern:
         result = {}
     elif method == "tools/list":
         result = {"tools": tool_manifest()}
@@ -359,8 +457,22 @@ async def _mcp_endpoint(request: Request) -> Response:
         bearer = auth[7:] if auth.lower().startswith("bearer ") else None
         result = await _call_tool(spec, params.get("arguments") or {}, bearer)
     else:
-        return JSONResponse(_rpc_error(rpc_id, -32601, f"unknown method {method}"))
+        return JSONResponse(
+            _rpc_error(rpc_id, -32601, f"unknown method {method}"),
+            status_code=404 if modern else 200,
+        )
+    if modern:
+        result |= {"resultType": "complete", "_meta": {f"{_META}serverInfo": server_info}}
+        if method in ("server/discover", "tools/list"):
+            result |= {"ttlMs": _LIST_TTL_MS, "cacheScope": "private"}
     return JSONResponse({"jsonrpc": "2.0", "id": rpc_id, "result": result})
+
+
+async def _mcp_post_only() -> Response:
+    # Without this, GET /mcp falls through to the web UI's catch-all page.
+    return JSONResponse(
+        {"detail": "send MCP requests with POST"}, status_code=405, headers={"Allow": "POST"}
+    )
 
 
 def mount_endpoints(app: FastAPI) -> None:
@@ -378,3 +490,6 @@ def mount_endpoints(app: FastAPI) -> None:
 
     _mount_http(app)
     app.add_api_route("/mcp", _mcp_endpoint, methods=["POST"], include_in_schema=False)
+    app.add_api_route(
+        "/mcp", _mcp_post_only, methods=["GET", "DELETE"], include_in_schema=False
+    )

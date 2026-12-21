@@ -4,7 +4,7 @@
   panels under it. Lives on the Tonight page; the Scope page links here.
 -->
 <script lang="ts">
-  import { api, type ScopeAutoTarget, type ScopeState } from '$lib/api';
+  import { api, type PlanChanges, type ScopeAutoTarget, type ScopeState } from '$lib/api';
   import { toast } from '$lib/toast.svelte';
 
   let {
@@ -40,10 +40,10 @@
   );
   const obs = $derived(scope?.observe ?? null);
 
-  async function setAuto(enabled: boolean, targets?: ScopeAutoTarget[]) {
+  async function save(change: () => Promise<unknown>) {
     saving = true;
     try {
-      await api.setScopeAuto({ enabled, targets });
+      await change();
       await onchanged();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
@@ -51,6 +51,8 @@
       saving = false;
     }
   }
+
+  const setAuto = (enabled: boolean) => save(() => api.setScopeAuto({ enabled }));
 
   function fmtHours(seconds: number): string {
     const h = seconds / 3600;
@@ -102,15 +104,12 @@
   }
 
   /** Change a setting on a row: one target, or every panel of a mosaic. */
-  function editRow(row: PlanRow, patch: Partial<ScopeAutoTarget>) {
-    const names = new Set(row.names);
-    const targets = (scope?.targets ?? []).map((t) => (names.has(t.name) ? { ...t, ...patch } : t));
-    return setAuto(!!sched?.enabled, targets);
+  function editRow(row: PlanRow, changes: PlanChanges) {
+    return save(() => api.patchPlanTargets(row.names, changes));
   }
 
   function removeRow(row: PlanRow) {
-    const names = new Set(row.names);
-    return setAuto(!!sched?.enabled, scope?.targets?.filter((o) => !names.has(o.name)));
+    return save(() => api.removePlanTargets(row.names));
   }
 
   /** Move a row up or down; a mosaic's panels move together. */
@@ -119,9 +118,16 @@
     const j = i + by;
     if (j < 0 || j >= order.length) return;
     [order[i], order[j]] = [order[j], order[i]];
-    const byName = new Map((scope?.targets ?? []).map((t) => [t.name, t]));
-    const targets = order.flatMap((r) => r.names.map((n) => byName.get(n)!));
-    return setAuto(!!sched?.enabled, targets);
+    const place = new Map(order.flatMap((r) => r.names).map((n, at) => [n, at]));
+    return save(async () => {
+      // Reordering saves the whole list, so start from the server's: a target added
+      // elsewhere since this page loaded goes last instead of getting lost.
+      const now = await api.getScope();
+      const targets = [...(now.targets ?? [])].sort(
+        (a, b) => (place.get(a.name) ?? Infinity) - (place.get(b.name) ?? Infinity) || 0,
+      );
+      await api.setScopeAuto({ enabled: !!now.scheduler?.enabled, targets });
+    });
   }
 </script>
 
@@ -192,7 +198,7 @@
               aria-label="Filter for {t.name}"
               disabled={saving}
               value={t.filter ?? ''}
-              onchange={(e) => editRow(row, { filter: e.currentTarget.value || null } as Partial<ScopeAutoTarget>)}
+              onchange={(e) => editRow(row, { filter: e.currentTarget.value || null } as PlanChanges)}
             >
               <option value="">Filter: auto</option>
               {#each filters as f (f)}
