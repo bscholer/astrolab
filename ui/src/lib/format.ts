@@ -5,24 +5,29 @@
 import type { JobSummary } from './api';
 
 /**
- * Pretty-print a template id. Templates are stored as snake_case ids
- * (`calibrate_register_stack`); the UI shows them with bullets and
- * Title Case, matching design.md "no snake_case in the UI".
- *
- * Add overrides here as new templates ship.
+ * How each template reads in the UI: a full name, and a short one for
+ * tight spots like the project cards. Templates are stored as snake_case
+ * ids (`calibrate_register_stack`); design.md says "no snake_case in the
+ * UI". Add a row here when a template ships under templates/.
  */
-const TEMPLATE_DISPLAY_NAMES: Record<string, string> = {
-  calibrate_register_stack: 'Calibrate · Register · Stack',
-  stack_per_night: 'Stack Each Night · Combine',
-  stack_per_night_duo: 'Duo-Band: Split Ha · OIII, Stack Each Night',
-  stack_per_night_duo_starless: 'Duo-Band: Stack Each Night, Starless Finish',
-  hoo_dwarf3_dualband: 'HOO Recombine',
-  hoo_recombine: 'HOO Recombine',
-  hso_recombine: 'HSO Recombine'
+const TEMPLATE_NAMES: Record<string, { name: string; short: string }> = {
+  calibrate_register_stack: { name: 'Calibrate · Register · Stack', short: 'Single stack' },
+  calibrate_register_stack_narrowband: {
+    name: 'Narrowband: Calibrate · Register · Stack',
+    short: 'Single stack, narrowband'
+  },
+  stack_per_night: { name: 'Stack Each Night · Combine', short: 'Stacked per night' },
+  stack_per_night_duo: { name: 'Duo-Band: Split Ha · OIII, Stack Each Night', short: 'Duo-band, per night' },
+  stack_per_night_duo_starless: {
+    name: 'Duo-Band: Stack Each Night, Starless Finish',
+    short: 'Duo-band, starless finish'
+  },
+  stack_mixed: { name: 'Broadband + Duo-Band: Stack Each Kind, Blend', short: 'Broadband + duo-band' }
 };
 
 export function templateDisplayName(id: string): string {
-  if (TEMPLATE_DISPLAY_NAMES[id]) return TEMPLATE_DISPLAY_NAMES[id];
+  const known = TEMPLATE_NAMES[id];
+  if (known) return known.name;
   // Fallback: split on underscores, title-case, join with bullets so it
   // at least reads like a phrase rather than a slug.
   return id
@@ -32,21 +37,8 @@ export function templateDisplayName(id: string): string {
     .join(' · ');
 }
 
-/** Short recipe names for tight spots like the project cards. */
-const TEMPLATE_SHORT_NAMES: Record<string, string> = {
-  calibrate_register_stack: 'Single stack',
-  calibrate_register_stack_narrowband: 'Single stack, narrowband',
-  stack_per_night: 'Stacked per night',
-  stack_per_night_duo: 'Duo-band, per night',
-  stack_per_night_duo_starless: 'Duo-band, starless finish',
-  stack_mixed: 'Broadband + duo-band',
-  hoo_dwarf3_dualband: 'HOO',
-  hoo_recombine: 'HOO',
-  hso_recombine: 'HSO'
-};
-
 export function templateShortName(id: string): string {
-  return TEMPLATE_SHORT_NAMES[id] ?? templateDisplayName(id);
+  return TEMPLATE_NAMES[id]?.short ?? templateDisplayName(id);
 }
 
 /**
@@ -68,17 +60,17 @@ export function formatDateSpan(start: string | null, end: string | null): string
   return `${mon(a)} ${a.getDate()} – ${mon(b)} ${b.getDate()}${yr}`;
 }
 
-/**
- * Failure percentage for a frame count. Whole percent only — design.md
- * forbids decimals here. A returned string of '' means "don't render
- * anything" (zero frames).
- */
 /** Share of frames the scope registered and kept, as "72% kept". */
 export function formatKeptPct(failed: number, total: number): string {
   if (!total) return '';
   return `${Math.round(((total - failed) / total) * 100)}% kept`;
 }
 
+/**
+ * Failure percentage for a frame count. Whole percent only — design.md
+ * forbids decimals here. A returned string of '' means "don't render
+ * anything" (zero frames).
+ */
 export function formatFailPct(failed: number, total: number): string {
   if (!total) return '';
   const pct = Math.round((failed / total) * 100);
@@ -117,13 +109,6 @@ export function filterBadgeClass(f: string | null | undefined): string {
   return rule ? `filter-badge ${rule.cls}` : 'filter-badge';
 }
 
-/**
- * CSS class hint for the failure pill. Pairs with .fail-pct in page
- * styles: zero gets a quiet good-color treatment, normal gets warn,
- * a quarter or more gets the loud bad treatment.
- */
-
-
 export function shortAgo(iso: string): string {
   const t = new Date(iso).getTime();
   const sec = (Date.now() - t) / 1000;
@@ -143,8 +128,12 @@ export function formatDuration(start: string | null, end: string | null): string
   const t1 = end ? new Date(end).getTime() : Date.now();
   const sec = (t1 - t0) / 1000;
   if (sec < 1) return '<1s';
-  if (sec < 60) return `${sec.toFixed(1)}s`;
-  return `${Math.floor(sec / 60)}m ${Math.floor(sec % 60)}s`;
+  if (sec < 59.95) return `${sec.toFixed(1)}s`;
+  const whole = Math.round(sec);
+  const h = Math.floor(whole / 3600);
+  const m = Math.floor((whole % 3600) / 60);
+  const s = whole % 60;
+  return h ? `${h}h ${m}m` : `${m}m ${s}s`;
 }
 
 export function formatExposure(j: Pick<JobSummary, 'capture'>): string {
@@ -165,10 +154,12 @@ export function formatExposure(j: Pick<JobSummary, 'capture'>): string {
 export function formatIntegrationTime(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return '—';
   if (seconds < 1) return '—';
-  if (seconds < 60) return `${Math.round(seconds)}s`;
-  if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
-  const h = Math.floor(seconds / 3600);
-  const m = Math.round((seconds % 3600) / 60);
+  if (seconds < 59.5) return `${Math.round(seconds)}s`;
+  // Round to whole minutes first, so 59m 50s reads "1h", never "60m" or "1h 60m".
+  const mins = Math.round(seconds / 60);
+  if (mins < 60) return `${mins}m`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
   return m === 0 ? `${h}h` : `${h}h ${m}m`;
 }
 
